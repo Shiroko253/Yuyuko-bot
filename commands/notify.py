@@ -167,6 +167,7 @@ class CountrySelect(Select):
 class CountrySelectView(View):
     def __init__(self, cog, author_id, guild_id, key, channel):
         super().__init__(timeout=180)
+        self.author_id = author_id
         grouped = cog.data_manager.regions_by_group()
         # View 最多約 5 個 Select；group 過多時只放前幾個 group 的 chunk
         row_count = 0
@@ -183,6 +184,12 @@ class CountrySelectView(View):
                 row_count += 1
             if row_count >= 5:
                 break
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("這不是你的設定面板哦～", ephemeral=True)
+            return False
+        return True
 
 
 class Notify(commands.Cog):

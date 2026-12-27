@@ -95,8 +95,8 @@ class SakuraDataManager:
         ]:
             os.makedirs(directory, exist_ok=True)
 
-        self.balance_lock: Optional[asyncio.Lock] = None
-        self.save_lock: Optional[asyncio.Lock] = None
+        self._balance_lock: Optional[asyncio.Lock] = None
+        self._save_lock: Optional[asyncio.Lock] = None
         self.is_backing_up = False
 
         # 1. Economy - Balance, Vault, Bank
@@ -233,15 +233,57 @@ class SakuraDataManager:
         }
 
     def setup_locks(self):
-        self.balance_lock = asyncio.Lock()
-        self.save_lock = asyncio.Lock()
+        self.ensure_locks()
         logger.info("asyncio.Lock 已在事件循環中初始化")
 
-    async def check_backup_status(self, interaction: discord.Interaction, command_name: str) -> bool:
+    @property
+    def balance_lock(self) -> asyncio.Lock:
+        if self._balance_lock is None:
+            self._balance_lock = asyncio.Lock()
+        return self._balance_lock
+
+    @balance_lock.setter
+    def balance_lock(self, value: Optional[asyncio.Lock]) -> None:
+        self._balance_lock = value
+
+    @property
+    def save_lock(self) -> asyncio.Lock:
+        if self._save_lock is None:
+            self._save_lock = asyncio.Lock()
+        return self._save_lock
+
+    @save_lock.setter
+    def save_lock(self, value: Optional[asyncio.Lock]) -> None:
+        self._save_lock = value
+
+    def ensure_locks(self) -> None:
+        """在事件循環中確保鎖已建立，避免指令早於 on_ready 時崩潰。"""
+        _ = self.balance_lock
+        _ = self.save_lock
+
+    async def _safe_reply(self, ctx_or_interaction, message: str) -> None:
+        """相容 ApplicationContext / Interaction，並處理已回應或已 defer 的情況。"""
+        try:
+            response = getattr(ctx_or_interaction, "response", None)
+            followup = getattr(ctx_or_interaction, "followup", None)
+            respond = getattr(ctx_or_interaction, "respond", None)
+            if response is not None and response.is_done():
+                if followup is not None:
+                    await followup.send(message, ephemeral=True)
+                    return
+            if respond is not None:
+                await respond(message, ephemeral=True)
+                return
+            if response is not None and not response.is_done():
+                await response.send_message(message, ephemeral=True)
+        except Exception as e:
+            logger.warning(f"無法送出攔截訊息：{e}")
+
+    async def check_backup_status(self, interaction, command_name: str) -> bool:
         if self.is_backing_up:
-            await interaction.response.send_message(
+            await self._safe_reply(
+                interaction,
                 f"⚠️ 幽幽子正在進行數據備份，`/{command_name}` 暫時無法使用，請稍候再試哦～🌸",
-                ephemeral=True
             )
             return False
         return True
@@ -250,17 +292,7 @@ class SakuraDataManager:
         """檢查該伺服器是否啟用經濟系統。關閉則攔截並回覆。"""
         guild = getattr(ctx_or_interaction, "guild", None)
         if guild is None:
-            msg = "🌸 幽靈幣系統只能在伺服器裡使用哦～"
-            try:
-                if hasattr(ctx_or_interaction, "respond"):
-                    await ctx_or_interaction.respond(msg, ephemeral=True)
-                elif hasattr(ctx_or_interaction, "response"):
-                    if ctx_or_interaction.response.is_done():
-                        await ctx_or_interaction.followup.send(msg, ephemeral=True)
-                    else:
-                        await ctx_or_interaction.response.send_message(msg, ephemeral=True)
-            except Exception:
-                pass
+            await self._safe_reply(ctx_or_interaction, "🌸 幽靈幣系統只能在伺服器裡使用哦～")
             return False
 
         guild_id = str(guild.id)
@@ -272,16 +304,7 @@ class SakuraDataManager:
                 f"`/{command_name}` 暫時無法使用。\n"
                 f"想重新開啟的話，請管理員使用 `/toggle_economy` 哦。"
             )
-            try:
-                if hasattr(ctx_or_interaction, "respond"):
-                    await ctx_or_interaction.respond(msg, ephemeral=True)
-                elif hasattr(ctx_or_interaction, "response"):
-                    if ctx_or_interaction.response.is_done():
-                        await ctx_or_interaction.followup.send(msg, ephemeral=True)
-                    else:
-                        await ctx_or_interaction.response.send_message(msg, ephemeral=True)
-            except Exception:
-                pass
+            await self._safe_reply(ctx_or_interaction, msg)
             return False
 
         return True
@@ -327,9 +350,15 @@ class SakuraDataManager:
     @staticmethod
     def _save_json(file_path: str, data: dict):
         try:
-            os.makedirs(os.path.dirname(file_path), exist_ok=True)
-            with open(file_path, "w", encoding="utf-8") as f:
+            directory = os.path.dirname(file_path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            tmp_path = f"{file_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=4, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, file_path)
         except Exception as e:
             logger.error(f"無法保存 JSON 檔案 {file_path}：{e}")
 
@@ -347,9 +376,15 @@ class SakuraDataManager:
     @staticmethod
     def _save_yaml(file_path: str, data: dict):
         try:
-            os.makedirs(os.path.dirname(file_path), exist_ok=True)
-            with open(file_path, "w", encoding="utf-8") as f:
+            directory = os.path.dirname(file_path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            tmp_path = f"{file_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 yaml.safe_dump(data, f, allow_unicode=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, file_path)
         except Exception as e:
             logger.error(f"無法保存 YAML 檔案 {file_path}：{e}")
 
@@ -396,45 +431,31 @@ class SakuraDataManager:
             snapshot["notify_cache"],
             )
 
+    def _build_snapshot(self) -> dict:
+        return {
+            "balance": copy.deepcopy(self.balance),
+            "server_vault": copy.deepcopy(self.server_vault),
+            "personal_bank": copy.deepcopy(self.personal_bank),
+            "credit": copy.deepcopy(self.credit),
+            "blackjack_data": copy.deepcopy(self.blackjack_data),
+            "invalid_bet_count": copy.deepcopy(self.invalid_bet_count),
+            "bot_status": copy.deepcopy(self.bot_status),
+            "dm_messages": copy.deepcopy(self.dm_messages),
+            "fishingbackpack": copy.deepcopy(self.fishingbackpack),
+            "user_config": copy.deepcopy(self.user_config),
+            "guild_config": copy.deepcopy(self.guild_config),
+            "notify_cache": copy.deepcopy(self.notify_cache),
+        }
+
     def save_all(self):
-        self._save_snapshot({
-            "balance": self.balance,
-            "server_vault": self.server_vault,
-            "personal_bank": self.personal_bank,
-            "credit": self.credit,
-            "blackjack_data": self.blackjack_data,
-            "invalid_bet_count": self.invalid_bet_count,
-            "bot_status": self.bot_status,
-            "dm_messages": self.dm_messages,
-            "fishingbackpack": self.fishingbackpack,
-            "user_config": self.user_config,
-            "guild_config": self.guild_config,
-            "notify_cache": self.notify_cache,  # ← 必加
-        })
+        self._save_snapshot(self._build_snapshot())
 
-        async def save_all_async(self):
-            if self.save_lock is None:
-                logger.warning("save_lock 尚未初始化，直接同步保存")
-                self.save_all()
-                return
-
-            async with self.save_lock:
-                snapshot = {
-                    "balance": copy.deepcopy(self.balance),
-                    "server_vault": copy.deepcopy(self.server_vault),
-                    "personal_bank": copy.deepcopy(self.personal_bank),
-                    "credit": copy.deepcopy(self.credit),
-                    "blackjack_data": copy.deepcopy(self.blackjack_data),
-                    "invalid_bet_count": copy.deepcopy(self.invalid_bet_count),
-                    "bot_status": copy.deepcopy(self.bot_status),
-                    "dm_messages": copy.deepcopy(self.dm_messages),
-                    "fishingbackpack": copy.deepcopy(self.fishingbackpack),
-                    "user_config": copy.deepcopy(self.user_config),
-                    "guild_config": copy.deepcopy(self.guild_config),
-                    "notify_cache": copy.deepcopy(self.notify_cache),  # ← 必加
-                }
-                await asyncio.to_thread(self._save_snapshot, snapshot)
-                logger.info("數據已安全保存")
+    async def save_all_async(self):
+        self.ensure_locks()
+        async with self.save_lock:
+            snapshot = self._build_snapshot()
+            await asyncio.to_thread(self._save_snapshot, snapshot)
+            logger.info("數據已安全保存")
 
 
 # ----------- 幽幽子的靈魂啟動 -----------
@@ -481,7 +502,7 @@ try:
 except KeyboardInterrupt:
     logger.info("幽幽子正在優雅地離去... (KeyboardInterrupt)")
 except Exception as e:
-    logger.critical(f"幽幽子遭遇致命錯誤：{e}", exp_info=True)
+    logger.critical(f"幽幽子遭遇致命錯誤：{e}", exc_info=True)
 finally:
     logger.info("正在封存所有記憶...")
     bot.data_manager.save_all()

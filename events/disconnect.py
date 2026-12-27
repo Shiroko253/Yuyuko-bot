@@ -262,6 +262,9 @@ class SakuraDrift(commands.Cog):
             raise
         except Exception as e:
             logger.error(f"守望任務發生錯誤: {e}", exc_info=True)
+            await asyncio.sleep(self.CHECK_INTERVAL)
+            if self.bg_task is None or self.bg_task.done():
+                self.bg_task = asyncio.create_task(self._check_long_disconnect())
 
     @commands.Cog.listener()
     async def on_disconnect(self) -> None:

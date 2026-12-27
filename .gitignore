@@ -51,6 +51,14 @@ Thumbs.db
 *.log
 logs/
 
+# Runtime data
+data/
+economy/
+*.db
+*.db-journal
+config/sakura_bot.db
+config/dm_messages.json
+
 # Temporary files
 tmp/
 temp/

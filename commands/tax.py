@@ -47,6 +47,10 @@ class Tax(commands.Cog):
             if not await self.data_manager.check_economy_enabled(ctx, "tax"):
                 return
 
+            if not ctx.guild:
+                await ctx.respond("徵稅只能在伺服器裡使用哦～", ephemeral=True)
+                return
+
             guild_id = str(ctx.guild.id)
             user_id  = str(ctx.author.id)
 

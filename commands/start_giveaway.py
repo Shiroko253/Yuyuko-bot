@@ -268,6 +268,10 @@ class Giveaway(commands.Cog):
             max_length=100
         )
     ):
+        if not ctx.guild:
+            await ctx.respond("抽獎只能在伺服器裡使用哦～", ephemeral=True)
+            return
+
         if not ctx.user.guild_permissions.administrator:
             await ctx.respond(
                 embed=discord.Embed(
@@ -330,7 +334,8 @@ class Giveaway(commands.Cog):
             icon_url=self.bot.user.display_avatar.url  # [Debug 修復 #2]
         )
         # Guild 沒有 display_icon，這裡的判斷是正確的
-        embed.set_thumbnail(url=ctx.guild.icon.url if ctx.guild.icon else None)
+        if ctx.guild.icon:
+            embed.set_thumbnail(url=ctx.guild.icon.url)
         embed.timestamp = discord.utils.utcnow()
 
         view = GiveawayView(

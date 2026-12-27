@@ -258,6 +258,7 @@ class Fish(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.data_manager = bot.data_manager
         self.rarity_weights_cache = None
 
     def get_fish_data(self) -> Optional[List[dict]]:

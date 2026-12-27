@@ -7,7 +7,16 @@ import os
 
 logger = logging.getLogger("SakuraBot.Help")
 
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 
 
 class HelpCog(commands.Cog):
@@ -57,7 +66,10 @@ class HelpCog(commands.Cog):
                     "> `reset_job` - 重選人生道路，換個新身分！\n"
                     "> `leaderboard` - 富豪榜在此，誰才是最閃耀明星？\n"
                     "> `shop` - 補充體力，換些神奇的小道具吧～\n"
-                    "> `backpack` - 打開背包，看看幽幽子幫妳收集了什麼好東西！"
+                    "> `backpack` - 打開背包，看看幽幽子幫妳收集了什麼好東西！\n"
+                    "> `server_bank` - 和幽幽子的櫻花金庫互動～\n"
+                    "> `credit` - 查詢借貸信譽值\n"
+                    "> `toggle_economy` - 管理員開關幽靈幣系統"
                 ),
                 color=discord.Color.from_rgb(251, 178, 218)
             ),
@@ -83,7 +95,11 @@ class HelpCog(commands.Cog):
                     "> `server_info` - 白玉樓的祕密資料都在這裡，來窺探一下吧～\n"
                     "> `user_info` - 查詢成員資料，妳會被誰吸引注意呢？\n"
                     "> `feedback` - 發現bug快告訴幽幽子，妳的心聲幽幽子都收到！\n"
-                    "> `quiz` - 挑戰知識問答，和幽幽子一起變聰明～"
+                    "> `quiz` - 挑戰知識問答，和幽幽子一起變聰明～\n"
+                    "> `about-bot` - 認識幽幽子\n"
+                    "> `invite` - 邀請幽幽子到你的伺服器\n"
+                    "> `notify` - 設定天氣或空氣品質推播\n"
+                    "> `clear` - 清理頻道訊息"
                 ),
                 color=discord.Color.from_rgb(251, 178, 218)
             ),

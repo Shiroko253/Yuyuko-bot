@@ -20,8 +20,18 @@ logger = logging.getLogger("SakuraBot.events.on_message")
 
 # [ChatAnywhere 專屬修復] 移除 /v1/ 避免新版 SDK 拼接後變成 /v1//v1/ 導致 404
 # 使用 .tech 域名通常比 .org 更穩定
-API_URL = 'https://api.chatanywhere.tech'
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+API_URL = 'https://api.chatanywhere.tech/v1'
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        logger.warning(f"環境變數 {name} 不是有效整數，已回退為 {default}")
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 
 # [相容性修復] 自動判斷 openai 套件版本
 IS_NEW_OPENAI = hasattr(openai, 'OpenAI')
@@ -343,7 +353,7 @@ class OnMessage(commands.Cog):
                     c = conn.cursor()
                     c.execute("""
                         SELECT message FROM UserMessages 
-                        WHERE user_id = ? OR user_id = 'system'
+                        WHERE user_id = ?
                         ORDER BY created_at DESC LIMIT 20
                     """, (user_id,))
                     context = "\n".join([f"{user_id}說: {row[0]}" for row in c.fetchall()])
@@ -398,7 +408,7 @@ class OnMessage(commands.Cog):
                     )
                     content = response.choices[0].message.content.strip()
                 else:
-                    openai.api_base = f"{API_URL}/v1"
+                    openai.api_base = API_URL
                     openai.api_key = api_key
                     response = openai.ChatCompletion.create(
                         model="gpt-3.5-turbo",
@@ -455,6 +465,7 @@ class OnMessage(commands.Cog):
                     self.current_api_index = (self.current_api_index + 1) % len(self.api_keys)
                     if self.current_api_index == original_index:
                         return "幽幽子現在有點懶洋洋的呢～等會兒再來吧♪"
+                    continue
 
     async def handle_complex_response(self, channel, responses):
         """處理複雜回應（多條訊息 + 延遲）"""
@@ -468,7 +479,7 @@ class OnMessage(commands.Cog):
         """主要訊息處理器"""
         self.bot.last_activity_time = time.time()
 
-        if message.author == self.bot.user or message.webhook_id:
+        if message.author.bot or message.webhook_id:
             return
 
         content = message.content
@@ -565,7 +576,7 @@ class OnMessage(commands.Cog):
             await self.handle_black_hole_activate(message)
             return
 
-        if '釋放' in content:
+        if message.author.id in self.bot.data_manager.black_hole_users and '釋放' in content:
             await self.handle_black_hole_release(message)
             return
 
@@ -683,6 +694,8 @@ class OnMessage(commands.Cog):
             'content': message.content,
             'timestamp': message.created_at.isoformat()
         })
+        if len(dm_messages[user_id]) > 100:
+            dm_messages[user_id] = dm_messages[user_id][-100:]
         await self.bot.data_manager.save_all_async()
         logger.info(f"私訊記錄: {message.author} - {message.content}")
 

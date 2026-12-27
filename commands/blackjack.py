@@ -63,7 +63,7 @@ class BlackjackGame:
 
     @staticmethod
     def progress_bar(value, max_value=21):
-        filled = int(value / max_value * 10)
+        filled = max(0, min(10, int(value / max_value * 10)))
         return "🌸" * filled + "⋯" * (10 - filled)
 
 
@@ -84,6 +84,7 @@ class BlackjackButtons(discord.ui.View):
                 if gd and gd.get("game_status") == "ongoing":
                     # [被動重構] 超時退還「實際扣除」的本金
                     refund_amount = gd.get("actual_bet", gd.get("bet", 0))
+                    self.data_manager.balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
                     self.data_manager.balance[self.guild_id][self.user_id] += refund_amount
                     self.data_manager.blackjack_data[self.guild_id][self.user_id]["game_status"] = "ended"
             if refund_amount is not None:
@@ -114,6 +115,7 @@ class BlackjackButtons(discord.ui.View):
         reward = round(base_bet * m, 2)
         
         async with self.data_manager.balance_lock:
+            self.data_manager.balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
             self.data_manager.balance[self.guild_id][self.user_id] += reward
             self.data_manager.blackjack_data[self.guild_id][self.user_id]["game_status"] = "ended"
         await self.data_manager.save_all_async()
@@ -135,6 +137,9 @@ class BlackjackButtons(discord.ui.View):
             await interaction.response.defer()
             async with self.data_manager.balance_lock:
                 gd = self.data_manager.blackjack_data[self.guild_id][self.user_id]
+                if gd.get("game_status") != "ongoing":
+                    await interaction.followup.send("這局已經結束了哦～", ephemeral=True)
+                    return
                 pc = gd["player_cards"]
                 pc.append(self.game.draw_card())
                 pt = self.game.calculate_hand(pc)
@@ -168,12 +173,19 @@ class BlackjackButtons(discord.ui.View):
             await interaction.response.defer()
             async with self.data_manager.balance_lock:
                 gd = self.data_manager.blackjack_data[self.guild_id][self.user_id]
+                if gd.get("game_status") != "ongoing":
+                    await interaction.followup.send("這局已經結束了哦～", ephemeral=True)
+                    return
                 pc = gd["player_cards"]; dc = gd["dealer_cards"]
                 base_bet = gd["base_bet"]; actual_bet = gd["actual_bet"]; ig = gd["is_gambler"]
                 gd["game_status"] = "ended"
+                self.game.dealer_cards = dc
                 self.game.dealer_play()
+                dc = self.game.dealer_cards
+                gd["dealer_cards"] = dc
                 # [被動重構] 傳入 base_bet 和 actual_bet
                 result, reward = self.game.settle_game(pc, dc, base_bet, actual_bet, ig)
+                self.data_manager.balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
                 self.data_manager.balance[self.guild_id][self.user_id] += reward
             
             await self.data_manager.save_all_async()
@@ -211,12 +223,15 @@ class BlackjackButtons(discord.ui.View):
             
             async with self.data_manager.balance_lock:
                 gd = self.data_manager.blackjack_data[self.guild_id][self.user_id]
-                if gd["double_down_used"]:
+                if gd.get("game_status") != "ongoing":
+                    error_type = "ended"
+                elif gd["double_down_used"]:
                     error_type = "used"
                 else:
                     base_bet = gd["base_bet"]
                     actual_bet = gd["actual_bet"]
                     ig = gd["is_gambler"]
+                    self.data_manager.balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
                     ub = self.data_manager.balance[self.guild_id][self.user_id]
                     
                     # [被動重構] 雙倍下注：額外扣除「實際下注」的金額
@@ -238,10 +253,16 @@ class BlackjackButtons(discord.ui.View):
                         gd["game_status"] = "ended"
                         
                         if player_total <= 21:
+                            self.game.dealer_cards = dc
                             self.game.dealer_play()
+                            dc = self.game.dealer_cards
+                            gd["dealer_cards"] = dc
                             result, reward = self.game.settle_game(pc, dc, doubled_base_bet, doubled_actual_bet, ig)
                             self.data_manager.balance[self.guild_id][self.user_id] += reward
 
+            if error_type == "ended":
+                await interaction.edit_original_response(embed=discord.Embed(title="🌸 這局已經結束了", description="請重新開始一局吧～", color=discord.Color.red()), view=None)
+                return
             if error_type == "used":
                 await interaction.edit_original_response(embed=discord.Embed(title="🌸 命運只能挑戰一次！", description="你已經用過雙倍下注了哦～", color=discord.Color.red()), view=self)
                 return
@@ -283,6 +304,7 @@ class BlackjackButtons(discord.ui.View):
 class Blackjack(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.data_manager = bot.data_manager
 
     @discord.slash_command(name="blackjack", description="🌸 幽幽子邀你在冥界櫻花園共舞一場21點～")
     async def blackjack(self, ctx, bet: float = discord.Option(float, "下注金額 (幽靈幣)", min_value=1.0)):
@@ -291,6 +313,9 @@ class Blackjack(commands.Cog):
         try:
             dm = self.bot.data_manager
             if not await dm.check_backup_status(ctx, "blackjack"): return
+            if not ctx.guild:
+                await ctx.respond("21 點只能在伺服器裡玩哦～", ephemeral=True)
+                return
 
             bet = round(bet, 2)
             uid = str(ctx.author.id); gid = str(ctx.guild.id)
@@ -316,7 +341,7 @@ class Blackjack(commands.Cog):
                 
                 game = BlackjackGame(); game.shuffle_deck()
                 pc, dc = game.deal_initial_cards()
-                dm.balance[gid][uid] = ub - actual_bet
+                dm.balance.setdefault(gid, {})[uid] = ub - actual_bet
                 
                 dm.blackjack_data.setdefault(gid,{})[uid] = {
                     "player_cards": pc, "dealer_cards": dc, 

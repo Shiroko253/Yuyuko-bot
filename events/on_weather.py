@@ -122,7 +122,7 @@ class WeatherMonitor(commands.Cog):
         )
         try:
             session = await self.get_session()
-            async with session.get(url, timeout=15) as resp:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     text = await resp.text()
                     logger.warning(
@@ -198,7 +198,11 @@ class WeatherMonitor(commands.Cog):
             if not w_conf or not w_conf.get("channel_id"):
                 continue
 
-            channel_id = int(w_conf["channel_id"])
+            try:
+                channel_id = int(w_conf["channel_id"])
+            except (TypeError, ValueError):
+                logger.error(f"天氣頻道 ID 無效: {w_conf.get('channel_id')}")
+                continue
             country = w_conf.get("country")
             city = w_conf.get("city")
             cities = self.data_manager.resolve_cities(country, city)
@@ -226,7 +230,7 @@ class WeatherMonitor(commands.Cog):
                 timestamp=datetime.now(LOCAL_TIMEZONE),
             )
 
-            for item in results:
+            for item in results[:25]:
                 rain = item.get("rain_prob")
                 rain_text = f"{rain}%" if rain is not None else "—"
                 precip = item.get("precip")

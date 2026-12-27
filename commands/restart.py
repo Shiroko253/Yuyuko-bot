@@ -7,7 +7,16 @@ from datetime import datetime, timezone
 import discord
 from discord.ext import commands
 
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 RESTART_WEBHOOK_URL = os.getenv("RESTART_WEBHOOK_URL")
 
 logger = logging.getLogger("SakuraBot.Restart")

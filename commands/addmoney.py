@@ -6,7 +6,16 @@ import os
 import traceback
 
 logger = logging.getLogger("SakuraBot.commands.addmoney")
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 
 
 class EconomyAdmin(commands.Cog):
@@ -14,6 +23,7 @@ class EconomyAdmin(commands.Cog):
 
     def __init__(self, bot: discord.Bot):
         self.bot = bot
+        self.data_manager = bot.data_manager
 
     async def _send_error_report(self, ctx: discord.ApplicationContext, error_msg: str, command_name: str, **kwargs):
         """輔助方法：發送錯誤報告給 AUTHOR_ID"""
@@ -51,11 +61,11 @@ class EconomyAdmin(commands.Cog):
         member: discord.Member,
         amount: str
     ):
+        """管理員添加金錢指令"""
         if not await self.data_manager.check_economy_enabled(ctx, "addmoney"):
             return
-        """管理員添加金錢指令"""
         try:
-            if not hasattr(self.bot, "data_manager") or not await self.bot.data_manager.check_backup_status(ctx, "addmoney"):
+            if not await self.data_manager.check_backup_status(ctx, "addmoney"):
                 return
             
             if ctx.user.id != AUTHOR_ID:
@@ -95,6 +105,7 @@ class EconomyAdmin(commands.Cog):
 
             # [Debug 修復 #1] 徹底移除全量遞迴轉換，改為只針對「目標用戶」進行單一數值轉換
             # 原版 convert_float_to_decimal 會遍歷整個 balance 字典，當用戶量大時會嚴重阻塞 Event Loop
+            data_manager.ensure_locks()
             async with data_manager.balance_lock:
                 # 1. 讀取舊餘額 (float -> Decimal)
                 old_balance_float = data_manager.balance.get(guild_id, {}).get(recipient_id, 0.0)
@@ -160,6 +171,10 @@ class EconomyAdmin(commands.Cog):
     ):
         """設置用戶金錢（而非增加）"""
         try:
+            if not await self.data_manager.check_economy_enabled(ctx, "setmoney"):
+                return
+            if not await self.data_manager.check_backup_status(ctx, "setmoney"):
+                return
             if ctx.user.id != AUTHOR_ID:
                 await ctx.respond("❌ 此指令需要最高權限～", ephemeral=True)
                 return

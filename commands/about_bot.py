@@ -27,7 +27,7 @@ class SakuraWhisper(commands.Cog):
         ]
 
     @discord.slash_command(
-        name="about-me",
+        name="about-bot",
         description="關於幽幽子的一切，隨櫻花瓣飄落～"
     )
     async def whisper_self(self, ctx: discord.ApplicationContext) -> None:

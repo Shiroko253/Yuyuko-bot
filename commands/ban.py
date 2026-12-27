@@ -157,6 +157,10 @@ class Ban(commands.Cog):
             max_value=7
         )
     ):
+        if not ctx.guild:
+            await ctx.respond("封禁只能在伺服器裡使用哦～", ephemeral=True)
+            return
+
         await ctx.defer(ephemeral=False)
 
         target_id, target_user, resolve_error = await self._resolve_target(ctx, member, user_id)

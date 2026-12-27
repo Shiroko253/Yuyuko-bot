@@ -44,8 +44,6 @@ class Work(commands.Cog):
             if not await self.data_manager.check_economy_enabled(ctx, "work"):
                 return
 
-            await ctx.defer(ephemeral=False)
-
             if ctx.guild is None:
                 await ctx.respond(
                     embed=discord.Embed(
@@ -56,6 +54,8 @@ class Work(commands.Cog):
                     ephemeral=True
                 )
                 return
+
+            await ctx.defer(ephemeral=False)
 
             guild_id = str(ctx.guild.id)
             user_id = str(ctx.user.id)
@@ -152,6 +152,8 @@ class Work(commands.Cog):
             if last_cooldown_str:
                 try:
                     cooldown_time = datetime.fromisoformat(last_cooldown_str)
+                    if cooldown_time.tzinfo is None:
+                        cooldown_time = cooldown_time.replace(tzinfo=now.tzinfo)
                 except Exception:
                     cooldown_time = None
 

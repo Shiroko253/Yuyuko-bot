@@ -58,7 +58,7 @@ class Timeout(commands.Cog):
                         color=discord.Color.from_rgb(205, 133, 232)
                     ).set_footer(
                         text="賞花時要保持安靜 · 幽幽子",
-                        icon_url=self.bot.user.avatar.url if self.bot.user.avatar else None
+                        icon_url=self.bot.user.display_avatar.url if self.bot.user else None
                     ),
                     ephemeral=True
                 )
@@ -108,7 +108,7 @@ class Timeout(commands.Cog):
                         description="呼呼～幽幽子可不會自己禁言自己呢!\n要是幽幽子安靜了，誰來賞花吃點心呢?",
                         color=discord.Color.gold()
                     ).set_thumbnail(
-                        url=self.bot.user.avatar.url if self.bot.user.avatar else None
+                        url=self.bot.user.display_avatar.url if self.bot.user else None
                     ).set_footer(text="幽幽子需要說話才能吃飽 · 幽幽子"),
                     ephemeral=True
                 )
@@ -184,7 +184,7 @@ class Timeout(commands.Cog):
                 )
                 embed.set_footer(
                     text="安靜下來，享受櫻花與美食吧 · 幽幽子",
-                    icon_url=self.bot.user.avatar.url if self.bot.user.avatar else None
+                    icon_url=self.bot.user.display_avatar.url if self.bot.user else None
                 )
                 embed.set_thumbnail(url=member.display_avatar.url)
 
@@ -209,7 +209,7 @@ class Timeout(commands.Cog):
                     )
                     dm_embed.set_footer(
                         text="請遵守伺服器規則 · 幽幽子",
-                        icon_url=self.bot.user.avatar.url if self.bot.user.avatar else None
+                        icon_url=self.bot.user.display_avatar.url if self.bot.user else None
                     )
                     await member.send(embed=dm_embed)
                 except (discord.Forbidden, discord.HTTPException):

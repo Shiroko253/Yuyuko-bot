@@ -195,6 +195,7 @@ class QuizCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.data_manager = bot.data_manager
         logger.info("🌸 問答挑戰指令已甦醒")
 
         self.difficulty_rewards = {
@@ -217,6 +218,9 @@ class QuizCog(commands.Cog):
         
         if not await self.data_manager.check_economy_enabled(ctx, "quiz"):
             return
+        if not ctx.guild:
+            await ctx.respond("問答獎勵只能在伺服器裡領取哦～", ephemeral=True)
+            return
 
         try:
             if data_manager:
@@ -224,6 +228,8 @@ class QuizCog(commands.Cog):
                 quiz_data = await asyncio.to_thread(
                     data_manager._load_json, "config/quiz.json", []
                 )
+                if isinstance(quiz_data, dict):
+                    quiz_data = quiz_data.get("questions") or quiz_data.get("quiz") or []
             else:
                 logger.warning("⚠️ 未找到 data_manager，使用備用載入方式")
                 import json
@@ -249,7 +255,7 @@ class QuizCog(commands.Cog):
                 ephemeral=True
             )
 
-        if not quiz_data:
+        if not quiz_data or not isinstance(quiz_data, list):
             logger.warning("⚠️ quiz.json 題庫為空")
             return await ctx.respond(
                 embed=self._create_error_embed(

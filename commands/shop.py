@@ -37,6 +37,9 @@ class Shop(commands.Cog):
         
         if not await self.data_manager.check_economy_enabled(ctx, "shop"):
             return
+        if not ctx.guild:
+            await ctx.respond("商店只能在伺服器裡使用哦～", ephemeral=True)
+            return
 
         try:
             # [Debug 修復 #2] 使用 to_thread 包裝同步 I/O，避免阻塞 Event Loop
@@ -268,6 +271,15 @@ class ConfirmBuyView(View):
             balance[self.guild_id][self.user_id] -= self.total_price
             new_balance = balance[self.guild_id][self.user_id]
 
+            user_config = self.data_manager.user_config
+            user_config.setdefault(self.guild_id, {}).setdefault(
+                self.user_id, {"stamina": 20, "max_stamina": 20, "backpack": []}
+            )
+            backpack = user_config[self.guild_id][self.user_id].setdefault("backpack", [])
+            item_name = self.item.get("name", "未知物品")
+            for _ in range(self.quantity):
+                backpack.append({"name": item_name})
+
         # 鎖外保存
         await self.data_manager.save_all_async()
 
@@ -276,7 +288,7 @@ class ConfirmBuyView(View):
 
         success_embed = discord.Embed(
             title="🎉 購買成功!",
-            description=f"你成功購買了 **{self.quantity}** 個 **{self.item.get('name')}**!\n要放入背包還是直接食用呢?",
+            description=f"你成功購買了 **{self.quantity}** 個 **{self.item.get('name')}**，已放入背包!\n要現在食用還是先留著呢?",
             color=discord.Color.from_rgb(144, 238, 144)
         )
         success_embed.add_field(name="💰 交易詳情", value=f"```yaml\n花費: {self.total_price:,}\n剩餘: {new_balance:,}\n```", inline=False)
@@ -326,51 +338,69 @@ class UseOrBackpackView(View):
 
     @discord.ui.button(label="直接食用", style=discord.ButtonStyle.primary, emoji="🍡")
     async def eat(self, button, interaction):
-        # [Debug 修復 #4] 向下相容 Stamina
-        stamina = self.item.get("Stamina", self.item.get("MP", 0)) * self.quantity
+        if interaction.user.id != int(self.user_id):
+            await interaction.response.send_message("這不是你的購買哦!", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        stamina_gain = self.item.get("Stamina", self.item.get("MP", 0)) * self.quantity
+        item_name = self.item.get("name", "未知物品")
+
+        async with self.cog.data_manager.balance_lock:
+            user_config = self.cog.data_manager.user_config
+            user_data = user_config.setdefault(self.guild_id, {}).setdefault(
+                self.user_id, {"stamina": 20, "max_stamina": 20, "backpack": []}
+            )
+            backpack = user_data.setdefault("backpack", [])
+            removed = 0
+            for _ in range(self.quantity):
+                for i, item in enumerate(backpack):
+                    if item.get("name") == item_name:
+                        backpack.pop(i)
+                        removed += 1
+                        break
+            if removed < self.quantity:
+                await interaction.followup.send("❌ 背包裡的供品數量不足，無法食用!", ephemeral=True)
+                return
+
+            old_stamina = user_data.get("stamina", 20)
+            max_stamina = user_data.get("max_stamina", 20)
+            new_stamina = min(max_stamina, old_stamina + stamina_gain)
+            user_data["stamina"] = new_stamina
+            actual = new_stamina - old_stamina
+
+        await self.cog.data_manager.save_all_async()
         embed = discord.Embed(
             title="🍡 享用美味!",
-            description=f"你食用了 **{self.quantity}** 個 **{self.item.get('name')}**，\n恢復了 **{stamina}** 點體力!\n\n櫻花樹下的美食，果然是最棒的～",
+            description=(
+                f"你食用了 **{self.quantity}** 個 **{item_name}**，\n"
+                f"體力恢復了 **{actual}** 點！（{old_stamina}/{max_stamina} → {new_stamina}/{max_stamina}）\n\n"
+                "櫻花樹下的美食，果然是最棒的～"
+            ),
             color=discord.Color.from_rgb(144, 238, 144)
         )
         embed.set_footer(text="美味無比 · 幽幽子")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-        for item in self.children: item.disabled = True
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        for item in self.children:
+            item.disabled = True
         self.stop()
 
-    @discord.ui.button(label="放入背包", style=discord.ButtonStyle.secondary, emoji="🎒")
+    @discord.ui.button(label="留在背包", style=discord.ButtonStyle.secondary, emoji="🎒")
     async def backpack(self, button, interaction):
-        # [Debug 修復 #6] 實作真正的背包寫入邏輯！
-        await interaction.response.defer(ephemeral=True)
-        
-        try:
-            user_config = self.cog.data_manager.user_config
-            
-            # 確保數據結構存在
-            user_config.setdefault(self.guild_id, {}).setdefault(self.user_id, {"stamina": 20, "max_stamina": 20, "backpack": []})
-            
-            # 將物品加入背包 (只記錄 name，與 backpack.py 的讀取邏輯一致)
-            item_record = {"name": self.item.get("name", "未知物品")}
-            user_config[self.guild_id][self.user_id]["backpack"].append(item_record)
-            
-            # 統一保存
-            await self.cog.data_manager.save_all_async()
-
-            embed = discord.Embed(
-                title="🎒 存入背包!",
-                description=f"供品已放入背包，等下再慢慢享用吧～\n記得不要放太久哦，不然會壞掉的!",
-                color=SHOP_COLOR
-            )
-            embed.set_footer(text="妥善保管 · 幽幽子")
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            
-            for item in self.children: item.disabled = True
-            self.stop()
-            logger.info(f"🎒 {interaction.user.name} 將 {self.quantity} 個 {self.item.get('name')} 放入背包")
-            
-        except Exception as e:
-            logger.error(f"❌ 放入背包失敗: {e}", exc_info=True)
-            await interaction.followup.send("❌ 放入背包時發生錯誤!", ephemeral=True)
+        if interaction.user.id != int(self.user_id):
+            await interaction.response.send_message("這不是你的購買哦!", ephemeral=True)
+            return
+        embed = discord.Embed(
+            title="🎒 已在背包!",
+            description="供品已放入背包，等下再慢慢享用吧～\n記得用 `/backpack` 打開背包哦!",
+            color=SHOP_COLOR
+        )
+        embed.set_footer(text="妥善保管 · 幽幽子")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        logger.info(f"🎒 {interaction.user.name} 將 {self.quantity} 個 {self.item.get('name')} 留在背包")
 
 
 def setup(bot: discord.Bot):

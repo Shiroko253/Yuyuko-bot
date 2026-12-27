@@ -338,6 +338,9 @@ class FishShop(commands.Cog):
         user_id_str = str(user_id)
         guild_id_str = str(guild_id)
 
+        if self.data_manager.is_backing_up:
+            return {"success": False, "message": "幽幽子正在備份，請稍候再售出～"}
+
         try:
             # [Debug 修復 #3] 徹底重構：全部改為記憶體操作，統一保存！
             
@@ -397,6 +400,9 @@ class FishShop(commands.Cog):
             return
         
         if not await self.data_manager.check_economy_enabled(ctx, "fish_shop"):
+            return
+        if not ctx.guild:
+            await ctx.respond("魚市只能在伺服器裡使用哦～", ephemeral=True)
             return
 
         await ctx.defer()

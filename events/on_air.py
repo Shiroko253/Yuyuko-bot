@@ -107,7 +107,7 @@ class AirQualityMonitor(commands.Cog):
         url = f"https://api.waqi.info/feed/{slug}/?token={WAQI_TOKEN}"
         try:
             session = await self.get_session()
-            async with session.get(url, timeout=15) as resp:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     return None
                 data = await resp.json()
@@ -154,7 +154,7 @@ class AirQualityMonitor(commands.Cog):
                 f"?coordinates={round(float(lat), 4)},{round(float(lon), 4)}"
                 "&radius=25000&limit=5"
             )
-            async with session.get(loc_url, headers=headers, timeout=15) as resp:
+            async with session.get(loc_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     return None
                 loc_data = await resp.json()
@@ -173,7 +173,7 @@ class AirQualityMonitor(commands.Cog):
                     sensor_param[sid] = str(param).lower()
 
             latest_url = f"https://api.openaq.org/v3/locations/{loc_id}/latest"
-            async with session.get(latest_url, headers=headers, timeout=15) as resp:
+            async with session.get(latest_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     return None
                 latest_data = await resp.json()
@@ -229,7 +229,7 @@ class AirQualityMonitor(commands.Cog):
         )
         try:
             session = await self.get_session()
-            async with session.get(url, timeout=15) as resp:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     return None
                 data = await resp.json()
@@ -310,7 +310,11 @@ class AirQualityMonitor(commands.Cog):
             if not air_conf or not air_conf.get("channel_id"):
                 continue
 
-            channel_id = int(air_conf["channel_id"])
+            try:
+                channel_id = int(air_conf["channel_id"])
+            except (TypeError, ValueError):
+                logger.error(f"空氣頻道 ID 無效: {air_conf.get('channel_id')}")
+                continue
             country = air_conf.get("country")
             city = air_conf.get("city")
             cities = self.data_manager.resolve_cities(country, city)
@@ -340,7 +344,7 @@ class AirQualityMonitor(commands.Cog):
                 color=color,
                 timestamp=datetime.now(LOCAL_TIMEZONE),
             )
-            for item in results:
+            for item in results[:25]:
                 level, advice, _ = get_aqi_info(item["aqi"])
                 embed.add_field(
                     name=f"📍 {item['city']}",

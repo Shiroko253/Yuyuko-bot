@@ -70,7 +70,8 @@ class ServerBank(commands.Cog):
                     try:
                         due_date = datetime.fromisoformat(loan["due_date"])
                         if due_date.tzinfo is None: due_date = due_date.replace(tzinfo=self.tz)
-                    except: continue
+                    except (TypeError, ValueError, KeyError):
+                        continue
 
                     days_overdue = (current_time - due_date).days
                     if days_overdue < 0: continue
@@ -123,16 +124,23 @@ class ServerBank(commands.Cog):
         bank_balance = personal_bank.get(guild_id, {}).get(user_id, {}).get("balance", 0.0)
         total_available = hand_balance + bank_balance
         remaining = amount_with_interest
+        recovered = 0.0
 
         deducted_hand = min(hand_balance, remaining) if hand_balance > 0 else 0.0
         if guild_id in balance and user_id in balance[guild_id]:
             balance[guild_id][user_id] -= deducted_hand
         remaining -= deducted_hand
+        recovered += deducted_hand
 
         deducted_bank = min(bank_balance, remaining) if remaining > 0 and bank_balance > 0 else 0.0
         if guild_id in personal_bank and user_id in personal_bank[guild_id]:
             personal_bank[guild_id][user_id]["balance"] -= deducted_bank
+        recovered += deducted_bank
+
+        vault = self.data_manager.server_vault.setdefault(guild_id, {}).setdefault("vault", {"total": 0.0, "contributions": {}})
+        vault["total"] = round(vault.get("total", 0.0) + recovered, 2)
         
+        personal_bank.setdefault(guild_id, {}).setdefault(user_id, {"balance": 0.0, "loan": None})
         personal_bank[guild_id][user_id]["loan"] = None
         
         # 調整信譽
@@ -222,6 +230,10 @@ class ServerBank(commands.Cog):
         if not await self.data_manager.check_economy_enabled(ctx, "server_bank"):
             return
 
+        if not ctx.guild:
+            await ctx.respond("金庫只能在伺服器裡使用哦～", ephemeral=True)
+            return
+
         guild_id, user_id, owner_id = str(ctx.guild.id), str(ctx.author.id), str(ctx.guild.owner_id)
         
         # 初始化國庫 (若需要)
@@ -253,7 +265,8 @@ class ServerBank(commands.Cog):
             try:
                 due_date = datetime.fromisoformat(loan["due_date"])
                 if due_date.tzinfo is None: due_date = due_date.replace(tzinfo=self.tz)
-            except: due_date = datetime.now(self.tz) + timedelta(days=5)
+            except (TypeError, ValueError, KeyError):
+                due_date = datetime.now(self.tz) + timedelta(days=5)
             
             amount_with_interest = round(loan["amount"] * (1 + loan["interest_rate"]), 2)
             days_overdue = max(0, (datetime.now(self.tz) - due_date).days)
@@ -352,14 +365,21 @@ class BankButtonsView(View):
         async with self.cog.data_manager.balance_lock:
             balance = self.cog.data_manager.balance
             user_balance = balance.get(self.guild_id, {}).get(self.user_id, 0.0)
-            if user_balance < amount_with_interest:
+            bank_balance = personal_bank.get(self.guild_id, {}).get(self.user_id, {}).get("balance", 0.0)
+            if user_balance + bank_balance < amount_with_interest:
                 await interaction.followup.send(f"餘額不足！需要 {self.cog.format_number(amount_with_interest)}", ephemeral=True)
                 return
 
-            balance[self.guild_id][self.user_id] -= amount_with_interest
+            remaining = amount_with_interest
+            deducted_hand = min(user_balance, remaining)
+            balance.setdefault(self.guild_id, {})[self.user_id] = user_balance - deducted_hand
+            remaining -= deducted_hand
+            if remaining > 0:
+                personal_bank.setdefault(self.guild_id, {}).setdefault(self.user_id, {"balance": 0.0, "loan": None})
+                personal_bank[self.guild_id][self.user_id]["balance"] = bank_balance - remaining
             personal_bank[self.guild_id][self.user_id]["loan"] = None
             if self.guild_id in server_vault and "vault" in server_vault[self.guild_id]:
-                server_vault[self.guild_id]["vault"]["total"] += loan["amount"]
+                server_vault[self.guild_id]["vault"]["total"] += amount_with_interest
 
         await self.cog.data_manager.save_all_async()
         await self.cog.log_transaction(self.guild_id, self.user_id, amount_with_interest, "repay")
@@ -393,7 +413,7 @@ class DepositModal(Modal):
             amount = Decimal(self.children[0].value.strip())
             if amount <= 0: raise ValueError
             amount = float(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-        except:
+        except (InvalidOperation, ValueError, TypeError):
             await interaction.followup.send("金額格式錯誤!", ephemeral=True)
             return
 
@@ -429,7 +449,7 @@ class WithdrawModal(Modal):
             amount = Decimal(self.children[0].value.strip())
             if amount <= 0: raise ValueError
             amount = float(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-        except:
+        except (InvalidOperation, ValueError, TypeError):
             await interaction.followup.send("金額格式錯誤!", ephemeral=True)
             return
 
@@ -466,7 +486,7 @@ class BorrowModal(Modal):
             amount = Decimal(self.children[0].value.strip())
             if amount <= 0: raise ValueError
             amount = float(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-        except:
+        except (InvalidOperation, ValueError, TypeError):
             await interaction.followup.send("金額格式錯誤!", ephemeral=True)
             return
 
@@ -531,7 +551,9 @@ class BorrowModal(Modal):
         embed.add_field(name="💰 金額", value=f"**{amount:,.2f}** 幽靈幣", inline=False)
         embed.add_field(name="📋 條款", value=f"```yaml\n利息: {interest_rate * 100:.0f}%\n需還: {self.cog.format_number(loan_data['amount'] * (1 + interest_rate))}\n截止: {datetime.fromisoformat(loan_data['due_date']).strftime('%Y-%m-%d')}\n```", inline=False)
         if credit_penalty_applied:
-            embed.add_field(name="💳 信譽警告", value=f"⚠️ 再次借貸，信譽 **-3**！\n{self.cog._credit_bar(credit_score)}", inline=False)
+            filled = max(0, min(10, int(credit_score)))
+            bar = "⬛" * 10 if credit_score <= 0 else ("🟢" if credit_score >= 8 else "🟡" if credit_score >= 5 else "🔴") * filled + "⬜" * (10 - filled)
+            embed.add_field(name="💳 信譽警告", value=f"⚠️ 再次借貸，信譽 **-3**！\n{bar}  **{credit_score}/10**", inline=False)
         
         await interaction.followup.send(embed=embed, ephemeral=True)
 

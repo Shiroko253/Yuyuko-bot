@@ -9,7 +9,16 @@ from datetime import datetime, time, timezone, timedelta
 
 logger = logging.getLogger("SakuraBot.events.auto_backup")
 
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 LOCAL_TIMEZONE = timezone(timedelta(hours=8))
 
 
@@ -35,6 +44,10 @@ class AutoBackup(commands.Cog):
         """每天凌晨 4:00 觸發在線備份"""
         logger.info("🌸 觸發每日在線備份任務...")
         await self._execute_online_backup()
+
+    @backup_task.before_loop
+    async def before_backup_task(self):
+        await self.bot.wait_until_ready()
 
     async def _execute_online_backup(self):
         """執行在線備份 (不關機)"""
@@ -85,7 +98,12 @@ class AutoBackup(commands.Cog):
             "bot_status": dm.bot_status,
             "dm_messages": dm.dm_messages,
             "fishingbackpack": dm.fishingbackpack,
-            "user_config": dm.user_config
+            "user_config": dm.user_config,
+            "server_vault": dm.server_vault,
+            "personal_bank": dm.personal_bank,
+            "credit": dm.credit,
+            "guild_config": dm.guild_config,
+            "notify_cache": dm.notify_cache,
         }
 
         json_payload = json.dumps(snapshot, ensure_ascii=False, indent=None)

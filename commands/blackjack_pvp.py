@@ -89,21 +89,24 @@ class BlackjackPVPManager:
         self.pending_challenges.pop(key, None)
 
     def start_game(self, guild_id, player1_id, player2_id, bet_amount):
+        game_key = f"{guild_id}:{player1_id}:{player2_id}"
         game = BlackjackPVPGame(player1_id, player2_id, bet_amount)
-        self.active_games[guild_id] = game
-        self.player_in_game[player1_id] = guild_id
-        self.player_in_game[player2_id] = guild_id
+        game.game_key = game_key
+        game.guild_id = guild_id
+        self.active_games[game_key] = game
+        self.player_in_game[player1_id] = game_key
+        self.player_in_game[player2_id] = game_key
         return game
 
     def get_game(self, guild_id):
         return self.active_games.get(guild_id)
 
-    def end_game(self, guild_id):
-        if guild_id in self.active_games:
-            game = self.active_games[guild_id]
+    def end_game(self, game_key):
+        if game_key in self.active_games:
+            game = self.active_games[game_key]
             self.player_in_game.pop(game.player1_id, None)
             self.player_in_game.pop(game.player2_id, None)
-            del self.active_games[guild_id]
+            del self.active_games[game_key]
 
     def is_player_in_game(self, user_id):
         return user_id in self.player_in_game
@@ -143,9 +146,11 @@ class ChallengeView(discord.ui.View):
             guild_id = str(interaction.guild.id)
             opponent_id = str(self.opponent.id)
             balance = self.cog.data_manager.balance
+            opponent_job = self.cog.get_player_job(guild_id, opponent_id)
+            required = self.bet_amount * 3 if opponent_job == "賭徒" else self.bet_amount
             opponent_balance = balance.get(guild_id, {}).get(opponent_id, 0.0)
-            if opponent_balance < self.bet_amount:
-                shortage = self.bet_amount - opponent_balance
+            if opponent_balance < required:
+                shortage = required - opponent_balance
                 await self.offer_loan(interaction, shortage)
                 return
             await self.start_pvp_game(interaction)
@@ -161,6 +166,13 @@ class ChallengeView(discord.ui.View):
         server_vault = self.cog.data_manager.server_vault
         vault_total = server_vault.get(guild_id, {}).get("vault", {}).get("total", 0.0)
         
+        credit_score = self.cog.data_manager.credit.get(guild_id, {}).get(opponent_id, {}).get("score", 10)
+        blacklist = self.cog.data_manager.server_vault.get(guild_id, {}).get("blacklist", [])
+        if credit_score <= 0 or opponent_id in blacklist:
+            await interaction.followup.send("你的信譽不足或已被列入黑名單，無法借貸參賽。", ephemeral=True)
+            self.stop()
+            return
+
         if vault_total < shortage:
             await interaction.followup.send(embed=discord.Embed(
                 title="🌸 國庫餘額不足",
@@ -214,6 +226,8 @@ class ChallengeView(discord.ui.View):
                     f"❌ {self.opponent.mention} 餘額不足！需要 **{opponent_actual_bet:.2f}** 幽靈幣",
                     ephemeral=True)
                 return
+            balance.setdefault(guild_id, {}).setdefault(challenger_id, 0.0)
+            balance.setdefault(guild_id, {}).setdefault(opponent_id, 0.0)
             balance[guild_id][challenger_id] -= challenger_actual_bet
             balance[guild_id][opponent_id] -= opponent_actual_bet
 
@@ -224,7 +238,7 @@ class ChallengeView(discord.ui.View):
         game.actual_bet_p2 = opponent_actual_bet
         game.deal_initial_cards()
 
-        game_view = PVPGameView(self.cog, game, guild_id, self.challenger, self.opponent)
+        game_view = PVPGameView(self.cog, game, guild_id, self.challenger, self.opponent, getattr(game, "game_key", guild_id))
         embed = self._create_game_embed(game)
         await interaction.edit_original_response(
             content=f"🌸⚔️ **遊戲開始！** {self.challenger.mention} 輪到你操作了！",
@@ -360,11 +374,12 @@ class LoanConfirmView(discord.ui.View):
 
 
 class PVPGameView(discord.ui.View):
-    def __init__(self, cog, game, guild_id, player1, player2):
+    def __init__(self, cog, game, guild_id, player1, player2, game_key=None):
         super().__init__(timeout=180)
         self.cog = cog
         self.game = game
         self.guild_id = guild_id
+        self.game_key = game_key or getattr(game, "game_key", guild_id)
         self.player1 = player1
         self.player2 = player2
         self.current_turn = game.player1_id
@@ -440,9 +455,12 @@ class PVPGameView(discord.ui.View):
                     payout = total_pool + loser_actual * 0.5
                 else:
                     payout = total_pool
+                balance.setdefault(self.guild_id, {}).setdefault(winner_id, 0.0)
                 balance[self.guild_id][winner_id] += payout
                 win_amount = payout
             else:
+                balance.setdefault(self.guild_id, {}).setdefault(self.game.player1_id, 0.0)
+                balance.setdefault(self.guild_id, {}).setdefault(self.game.player2_id, 0.0)
                 balance[self.guild_id][self.game.player1_id] += self.game.actual_bet_p1
                 balance[self.guild_id][self.game.player2_id] += self.game.actual_bet_p2
                 win_amount = None
@@ -463,7 +481,7 @@ class PVPGameView(discord.ui.View):
             await interaction.edit_original_response(content=result_text, embed=embed, view=self)
         except Exception:
             pass
-        pvp_manager.end_game(self.guild_id)
+        pvp_manager.end_game(self.game_key)
         self.stop()
         logger.info(f"PVP 遊戲結束: {reason}, 勝者: {winner_id}")
 
@@ -580,9 +598,16 @@ class PVPGameView(discord.ui.View):
         self.game.winner = winner_id
         p1_job = self.get_player_job(self.game.player1_id)
         p2_job = self.get_player_job(self.game.player2_id)
+        winner_job = self.get_player_job(winner_id)
+        loser_id = self.game.player2_id if winner_id == self.game.player1_id else self.game.player1_id
+        loser_job = self.get_player_job(loser_id)
         total_pool = self.game.actual_bet_p1 + self.game.actual_bet_p2
+        if winner_job != "賭徒" and loser_job == "賭徒":
+            loser_actual = self.game.actual_bet_p2 if loser_id == self.game.player2_id else self.game.actual_bet_p1
+            total_pool = total_pool + loser_actual * 0.5
 
         async with self.cog.data_manager.balance_lock:
+            self.cog.data_manager.balance.setdefault(self.guild_id, {}).setdefault(winner_id, 0.0)
             self.cog.data_manager.balance[self.guild_id][winner_id] += total_pool
 
         await self.cog.data_manager.save_all_async()
@@ -598,7 +623,7 @@ class PVPGameView(discord.ui.View):
                 await self.message.edit(content=result_text, embed=embed, view=self)
         except Exception as e:
             logger.error(f"PVP timeout 更新訊息失敗: {e}")
-        pvp_manager.end_game(self.guild_id)
+        pvp_manager.end_game(self.game_key)
         logger.info(f"PVP 遊戲超時結束, 勝者: {winner_id}")
 
 
@@ -622,6 +647,10 @@ class BlackjackPVP(commands.Cog):
             if not await self.data_manager.check_backup_status(ctx, "blackjack_pvp"):
                 return
 
+            if not ctx.guild:
+                await ctx.respond("PVP 只能在伺服器裡進行哦～", ephemeral=True)
+                return
+
             guild_id = str(ctx.guild.id)
             challenger_id = str(ctx.author.id)
             opponent_id = str(opponent.id)
@@ -641,11 +670,13 @@ class BlackjackPVP(commands.Cog):
                 return
 
             balance = self.data_manager.balance
+            challenger_job = self.get_player_job(guild_id, challenger_id)
+            required_bet = bet * 3 if challenger_job == "賭徒" else bet
             challenger_balance = balance.get(guild_id, {}).get(challenger_id, 0.0)
-            if challenger_balance < bet:
+            if challenger_balance < required_bet:
                 await ctx.respond(embed=discord.Embed(
                     title="🌸 餘額不足",
-                    description=f"你的餘額只有 **{challenger_balance:.2f}** 幽靈幣，無法下注 **{bet:.2f}** 幽靈幣",
+                    description=f"你的餘額只有 **{challenger_balance:.2f}** 幽靈幣，無法下注 **{required_bet:.2f}** 幽靈幣",
                     color=discord.Color.red()), ephemeral=True)
                 return
 

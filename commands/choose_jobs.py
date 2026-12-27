@@ -13,6 +13,7 @@ class ChooseJob(commands.Cog):
     """✿ 冥界職業祭典 ✿"""
     def __init__(self, bot: discord.Bot):
         self.bot = bot
+        self.data_manager = bot.data_manager
 
     @discord.slash_command(name="choose_job", description="幽幽子邀你選擇靈魂的工作～")
     async def choose_job(self, ctx: discord.ApplicationContext):
@@ -21,6 +22,10 @@ class ChooseJob(commands.Cog):
         
         try:
             if not await self.bot.data_manager.check_backup_status(ctx, "choose_job"):
+                return
+
+            if not ctx.guild:
+                await ctx.respond("職業選擇只能在伺服器裡使用哦～", ephemeral=True)
                 return
 
             guild_id = str(ctx.guild.id)
@@ -122,7 +127,8 @@ class ChooseJob(commands.Cog):
                                 return
 
                             u_info["job"] = chosen_job
-                            u_info.pop("sub_job", None) # 更換正職時，自動清除副職
+                            if chosen_job == "漁夫" or chosen_job == "賭徒":
+                                u_info.pop("sub_job", None)
                             msg = f"你已選擇 **{chosen_job}** 作為你的正職！"
                             color = discord.Color.green()
 

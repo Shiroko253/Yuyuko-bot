@@ -67,6 +67,7 @@ class Backpack(commands.Cog):
 
     def __init__(self, bot: discord.Bot):
         self.bot = bot
+        self.data_manager = bot.data_manager
 
     @discord.slash_command(
         name="backpack",
@@ -76,7 +77,9 @@ class Backpack(commands.Cog):
         """查看背包並管理物品"""
         if not await self.data_manager.check_economy_enabled(ctx, "backpack"):
             return
-        
+        if not await self.data_manager.check_backup_status(ctx, "backpack"):
+            return
+
         if not ctx.guild:
             await ctx.respond("❌ 背包功能只能在伺服器裡使用哦～", ephemeral=True)
             return
@@ -198,20 +201,23 @@ class Backpack(commands.Cog):
                     if not await self.bot.data_manager.check_backup_status(use_inter, "backpack 使用"):
                         return
 
-                    # 從背包移除物品
-                    for i, item in enumerate(user_data["backpack"]):
-                        if item.get("name") == selected_item_name:
-                            user_data["backpack"].pop(i)
-                            break
+                    removed = False
+                    async with data_manager.balance_lock:
+                        backpack_list = user_data.setdefault("backpack", [])
+                        for i, item in enumerate(backpack_list):
+                            if item.get("name") == selected_item_name:
+                                backpack_list.pop(i)
+                                removed = True
+                                break
+                        if not removed:
+                            await use_inter.response.send_message("背包裡已經沒有這個物品了～", ephemeral=True)
+                            return
 
-                    # [修改] 計算體力恢復，並限制不超過最大體力上限
-                    old_stamina = user_data.get("stamina", 20)
-                    max_stamina = user_data.get("max_stamina", 20)
-                    
-                    # 恢復體力，但不超過上限
-                    new_stamina = min(max_stamina, old_stamina + stamina_value)
-                    user_data["stamina"] = new_stamina
-                    actual_recovered = new_stamina - old_stamina
+                        old_stamina = user_data.get("stamina", 20)
+                        max_stamina = user_data.get("max_stamina", 20)
+                        new_stamina = min(max_stamina, old_stamina + stamina_value)
+                        user_data["stamina"] = new_stamina
+                        actual_recovered = new_stamina - old_stamina
 
                     await data_manager.save_all_async()
 
@@ -245,11 +251,17 @@ class Backpack(commands.Cog):
                         await donate_inter.response.edit_message(embed=reject_embed, view=None)
                         return
 
-                    # 從背包移除物品
-                    for i, item in enumerate(user_data["backpack"]):
-                        if item.get("name") == selected_item_name:
-                            user_data["backpack"].pop(i)
-                            break
+                    removed = False
+                    async with data_manager.balance_lock:
+                        backpack_list = user_data.setdefault("backpack", [])
+                        for i, item in enumerate(backpack_list):
+                            if item.get("name") == selected_item_name:
+                                backpack_list.pop(i)
+                                removed = True
+                                break
+                    if not removed:
+                        await donate_inter.response.send_message("背包裡已經沒有這個物品了～", ephemeral=True)
+                        return
 
                     await data_manager.save_all_async()
 

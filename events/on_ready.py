@@ -21,7 +21,7 @@ class SakuraAwakening(commands.Cog):
         # [Debug 修復 #2] 修正註解以符合程式碼邏輯
         # 原因：asyncio.Lock 是綁定到 Event Loop 的，只要 Bot 沒有重啟 (Event Loop 不變)，
         # Lock 就不需要重新建立。保留 is None 判斷可避免重複建立，效能更好。
-        if self.bot.data_manager.save_lock is None:
+        if self.bot.data_manager._save_lock is None:
             self.bot.data_manager.setup_locks()
 
         # [Debug 修復 #3] 將 change_presence 移到 ready_fired 判斷之前

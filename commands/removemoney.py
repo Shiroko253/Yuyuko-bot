@@ -4,7 +4,16 @@ from decimal import Decimal, ROUND_DOWN, InvalidOperation
 import discord
 from discord.ext import commands
 
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 logger = logging.getLogger("SakuraBot.RemoveMoney")
 
 
@@ -86,6 +95,10 @@ class RemoveMoney(commands.Cog):
                 # [Debug 修復 #2] 使用 display_avatar
                 embed.set_thumbnail(url=self.bot.user.display_avatar.url)
                 await ctx.respond(embed=embed, ephemeral=True)
+                return
+
+            if not ctx.guild:
+                await ctx.respond("這個命令只能在伺服器裡用唷～", ephemeral=True)
                 return
 
             guild_id = str(ctx.guild.id)
