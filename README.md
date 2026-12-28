@@ -51,6 +51,28 @@ Want to dive deep into Yuyuko Bot's systems? Check out our official documentatio
 ---
 
 
+## 🔑 Setup / `.env`
+
+Copy `.env.example` to `.env` and fill in at least:
+
+```env
+BOT_TOKEN=your_discord_bot_token
+GROQ_API_KEY=your_groq_api_key
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_FALLBACK_MODELS=openai/gpt-oss-20b,qwen/qwen3.8-27b
+GROQ_BASE_URL=https://api.groq.com/openai/v1
+```
+
+Optional extras:
+- `GROQ_API_KEYS` — comma-separated Groq keys; the bot rotates them on HTTP 429
+- `GROQ_MAX_TOKENS` — completion cap, default `400`
+- `API_URL` — alternate override for the OpenAI-compatible base URL
+- Legacy `CHATANYWHERE_API` / `CHATANYWHERE_API2` are still read if no Groq key is set, but the default backend is now Groq
+
+The AI chat path uses Groq's OpenAI-compatible API, keeps conversation history short for the free-tier 8K TPM budget, and falls back across keys/models when rate-limited.
+
+---
+
 ## 💤 Current Status & Architecture
 
 Yuyuko Bot is currently **fully modularized (Cogs)** and powered by an **enterprise-grade data architecture**.  

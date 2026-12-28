@@ -49,6 +49,28 @@
 
 ---
 
+## 🔑 啟動設定 / `.env`
+
+請複製 `.env.example` 成 `.env`，至少填入：
+
+```env
+BOT_TOKEN=你的_Discord_Bot_Token
+GROQ_API_KEY=你的_Groq_API_Key
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_FALLBACK_MODELS=openai/gpt-oss-20b,qwen/qwen3.8-27b
+GROQ_BASE_URL=https://api.groq.com/openai/v1
+```
+
+可選變數：
+- `GROQ_API_KEYS`：多把 Groq 金鑰，逗號分隔；遇到 429 會自動輪替
+- `GROQ_MAX_TOKENS`：回覆長度上限，預設 `400`
+- `API_URL`：另一個可覆寫 OpenAI 相容端點的變數
+- 若尚未遷移，仍會讀取舊的 `CHATANYWHERE_API` / `CHATANYWHERE_API2`，但預設後端已改為 Groq，請改用 Groq 金鑰
+
+AI 對話已改走 Groq 的 OpenAI 相容 API。系統會限制對話歷史長度以符合免費方案約 8K TPM，並在速率限制時輪替金鑰與備援模型；若全部都被限流，會回覆友善的繁體中文提示。
+
+---
+
 ## 💤 現有狀態與底層架構
 
 目前的 **Yuyuko Bot** 採用 **全模組化 (Cog)** 架構，並搭載了**企業級的數據管理系統**。  
