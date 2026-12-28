@@ -509,3 +509,7 @@ finally:
     logger.info("正在封存所有記憶...")
     bot.data_manager.save_all()
     logger.info("靈魂已歸於寂靜")
+
+if getattr(bot, "_should_restart", False):
+    logger.info("🔄 幽幽子即將重生，執行進程替換...")
+    os.execv(sys.executable, [sys.executable] + sys.argv)

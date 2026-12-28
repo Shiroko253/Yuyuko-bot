@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 from typing import Any, Iterable, Optional
 
@@ -38,6 +39,26 @@ def schedule_close_session(session: Optional[aiohttp.ClientSession], loop: Optio
     running_loop.create_task(close_client_session(session))
 
 
+def _cancel_cog_tasks(bot: Any) -> None:
+    """Stop Cog background loops so they cannot recreate sessions during shutdown."""
+    for cog in (getattr(bot, "cogs", {}) or {}).values():
+        for name, attr in vars(type(cog)).items():
+            if callable(getattr(attr, "is_running", None)) and callable(getattr(attr, "cancel", None)):
+                loop_obj = getattr(cog, name, None)
+                if loop_obj is not None and loop_obj.is_running():
+                    loop_obj.cancel()
+
+
+async def _sweep_remaining_sessions() -> int:
+    """Close any ClientSession still alive after bot.close()."""
+    closed = 0
+    for obj in list(gc.get_objects()):
+        if isinstance(obj, aiohttp.ClientSession) and not obj.closed:
+            await close_client_session(obj)
+            closed += 1
+    return closed
+
+
 def _iter_cog_sessions(bot: Any) -> Iterable[aiohttp.ClientSession]:
     cogs = getattr(bot, "cogs", {}) or {}
     seen: set[int] = set()
@@ -56,6 +77,7 @@ def _iter_cog_sessions(bot: Any) -> Iterable[aiohttp.ClientSession]:
 
 async def close_bot_http_sessions(bot: Any, *, wait: float = CONNECTOR_SHUTDOWN_WAIT) -> int:
     """Close every Cog-held aiohttp session and wait for connectors to drop."""
+    _cancel_cog_tasks(bot)
     closed = 0
     for cog in (getattr(bot, "cogs", {}) or {}).values():
         closer = getattr(cog, "close_http_session", None)
@@ -88,10 +110,11 @@ def install_bot_close_hook(bot: Any) -> None:
     original_close = bot.close
 
     async def close_with_session_cleanup(*args, **kwargs):
-        await close_bot_http_sessions(bot)
+        await close_bot_http_sessions(bot, wait=0)
         result = original_close(*args, **kwargs)
         if asyncio.iscoroutine(result):
             await result
+        await _sweep_remaining_sessions()
         await asyncio.sleep(CONNECTOR_SHUTDOWN_WAIT)
 
     bot.close = close_with_session_cleanup

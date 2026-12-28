@@ -32,7 +32,12 @@ async def _exercise_lifecycle() -> None:
     import aiohttp
     from aiohttp import web
     import discord
-    from utils.aiohttp_cleanup import close_bot_http_sessions, install_bot_close_hook
+    from utils.aiohttp_cleanup import (
+        _cancel_cog_tasks,
+        _sweep_remaining_sessions,
+        close_bot_http_sessions,
+        install_bot_close_hook,
+    )
 
     async def handle(_request):
         return web.Response(text="ok")
@@ -73,6 +78,15 @@ async def _exercise_lifecycle() -> None:
         drift.session = aiohttp.ClientSession()
     drift_session = drift.session
 
+    # Startup/hourly loops must be cancelled before sessions are closed,
+    # otherwise they can recreate a ClientSession during shutdown.
+    assert air.check_air.is_running()
+    assert weather.weather_task.is_running()
+    _cancel_cog_tasks(live_bot)
+    await asyncio.sleep(0)
+    assert not air.check_air.is_running()
+    assert not weather.weather_task.is_running()
+
     # Open real connectors so an unclean shutdown would emit Unclosed connector.
     for session in (air_session, weather_session, drift_session):
         async with session.get(url) as resp:
@@ -85,9 +99,80 @@ async def _exercise_lifecycle() -> None:
             await resp.read()
     await asyncio.sleep(0)
 
+    # Simulate /restart: set the flag, then close without execv in the command.
+    restart_cog = live_bot.get_cog("RestartCog")
+    assert restart_cog is not None
+    live_bot._should_restart = False
+
+    class _DummyResponse:
+        def is_done(self):
+            return True
+
+    class _DummyUser:
+        def __init__(self, user_id):
+            self.id = user_id
+            self.name = "tester"
+            self.display_avatar = type("A", (), {"url": "https://example.com/a.png"})()
+
+    class _DummyCtx:
+        def __init__(self, bot, user_id):
+            self.bot = bot
+            self.user = _DummyUser(user_id)
+            self.response = _DummyResponse()
+
+        async def respond(self, *args, **kwargs):
+            return None
+
+        async def followup_send(self, *args, **kwargs):
+            return None
+
+    import commands.restart as restart_mod
+    original_author = restart_mod.AUTHOR_ID
+    restart_mod.AUTHOR_ID = 1
+    try:
+        ctx = _DummyCtx(live_bot, 1)
+        # Avoid a real Discord close during the flag check; restore afterwards.
+        original_close = live_bot.close
+
+        async def _fake_close(*args, **kwargs):
+            return None
+
+        live_bot.close = _fake_close
+        live_bot.data_manager.save_all_async = _fake_close
+        live_bot._connection.user = _DummyUser(999)
+        await restart_cog.restart(ctx)
+        assert live_bot._should_restart is True
+        live_bot.close = original_close
+    finally:
+        restart_mod.AUTHOR_ID = original_author
+
+    # A stray session not attached to a Cog must still be swept.
+    stray = aiohttp.ClientSession()
+    async with stray.get(url) as resp:
+        await resp.read()
+    swept = await _sweep_remaining_sessions()
+    assert stray.closed
+    assert swept >= 1
+
+    # Recreate Cog sessions if the restart flag test did not close them.
+    if air.session is None or air.session.closed:
+        air_session = await air.get_session()
+        async with air_session.get(url) as resp:
+            await resp.read()
+    if weather.session is None or weather.session.closed:
+        weather_session = await weather.get_session()
+        async with weather_session.get(url) as resp:
+            await resp.read()
+    if drift.session is None or drift.session.closed:
+        drift.session = aiohttp.ClientSession()
+        drift_session = drift.session
+        async with drift_session.get(url) as resp:
+            await resp.read()
+
     # Simulate /restart and /shutdown close path.
     await live_bot.close()
     await close_bot_http_sessions(live_bot)
+    await _sweep_remaining_sessions()
 
     assert air_session.closed
     assert weather_session.closed
