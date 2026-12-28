@@ -45,6 +45,7 @@ async def send_webhook_message(bot: discord.Bot, content: str, color: discord.Co
             webhook = discord.Webhook.from_url(RESTART_WEBHOOK_URL, session=temp_session)
             await webhook.send(embed=embed)
             logger.info("透過臨時通道向冥界傳遞重啟訊息")
+        await asyncio.sleep(0.25)
     except Exception as e:
         logger.error(f"向冥界傳遞訊息時發生異常: {e}", exc_info=True)
 
@@ -112,6 +113,7 @@ class RestartCog(commands.Cog):
             # 如果直接 os.execv，Gateway 會被強制切斷，導致 Discord 顯示 Bot 異常離線
             logger.info("正在優雅關閉 Gateway 連線...")
             await self.bot.close()
+            await asyncio.sleep(0.25)
             
             logger.info("幽幽子即將重生，靈魂歸於寂靜後再度甦醒")
             

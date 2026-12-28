@@ -784,6 +784,7 @@ class OnMessage(commands.Cog):
             await message.channel.send("正在關閉...")
             await self.bot.data_manager.save_all_async()
             await self.bot.close()
+            await asyncio.sleep(0.25)
         else:
             await message.channel.send("你無權關閉我 >_<")
 

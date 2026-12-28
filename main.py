@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 import discord
 from discord.ext import commands
 import asyncio
+from utils.aiohttp_cleanup import install_bot_close_hook
 
 # ----------- 靈魂日誌的啟動 -----------
 os.makedirs("logs", exist_ok=True)
@@ -70,6 +71,7 @@ intents.members = True
 
 bot = discord.Bot(intents=intents, auto_sync_commands=True)
 bot.commands_error_logger = commands_error_logger
+install_bot_close_hook(bot)
 
 # ----------- 各資料檔案的預設值常數 -----------
 BOT_STATUS_DEFAULT = {

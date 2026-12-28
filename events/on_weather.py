@@ -4,6 +4,7 @@ import aiohttp
 import discord
 from discord.ext import commands, tasks
 from datetime import datetime, timezone, timedelta, time
+from utils.aiohttp_cleanup import close_client_session, schedule_close_session
 
 logger = logging.getLogger("SakuraBot.events.on_weather")
 LOCAL_TIMEZONE = timezone(timedelta(hours=8))
@@ -79,8 +80,11 @@ class WeatherMonitor(commands.Cog):
 
     def cog_unload(self):
         self.weather_task.cancel()
-        if self.session and not self.session.closed:
-            self.bot.loop.create_task(self.session.close())
+        schedule_close_session(self.session, getattr(self.bot, "loop", None))
+
+    async def close_http_session(self):
+        await close_client_session(self.session)
+        self.session = None
 
     async def get_session(self):
         if self.session is None or self.session.closed:

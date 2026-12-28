@@ -4,6 +4,7 @@ import random
 import logging
 import os
 import aiohttp
+import asyncio
 from datetime import datetime, timezone
 
 logger = logging.getLogger("SakuraBot.Feedback")
@@ -111,6 +112,7 @@ class FeedbackView(discord.ui.View):
                             "啊呀…櫻花瓣在半空中散落了，請稍後再試一次吧～",
                             ephemeral=True
                         )
+            await asyncio.sleep(0)
 
         except aiohttp.ClientError as e:
             logger.error(f"Webhook 發送時發生網路錯誤: {e}")

@@ -7,6 +7,7 @@ import discord
 from discord.ext import commands
 import aiohttp
 from discord import Webhook, Embed
+from utils.aiohttp_cleanup import close_client_session, schedule_close_session
 
 logger = logging.getLogger("SakuraBot.events.disconnect")
 
@@ -187,8 +188,7 @@ class SakuraDrift(commands.Cog):
 
         # [Debug 修復 #2] 使用共用的 self.session，避免頻繁創建/銷毀
         if not self.session or self.session.closed:
-            logger.error("Webhook Session 未初始化或已關閉，無法發送警訊")
-            return
+            self.session = aiohttp.ClientSession()
 
         try:
             webhook = Webhook.from_url(WEBHOOK_URL, session=self.session)
@@ -216,19 +216,21 @@ class SakuraDrift(commands.Cog):
             self.bg_task = asyncio.create_task(self._check_long_disconnect())
             logger.info("幽幽子的守望任務已啟動")
 
-    async def cog_unload(self) -> None:
-        """當模組卸載，停止守望任務"""
+    async def close_http_session(self) -> None:
         if self.bg_task and not self.bg_task.done():
             self.bg_task.cancel()
             try:
                 await self.bg_task
             except asyncio.CancelledError:
                 pass
-        
-        # [Debug 修復 #2] 在 cog_unload 中優雅關閉 Session，防止記憶體洩漏
-        if self.session and not self.session.closed:
-            await self.session.close()
-            
+        await close_client_session(self.session)
+        self.session = None
+
+    def cog_unload(self) -> None:
+        """Pycord 的 cog_unload 必須是同步函式，不能是 coroutine。"""
+        if self.bg_task and not self.bg_task.done():
+            self.bg_task.cancel()
+        schedule_close_session(self.session, getattr(self.bot, "loop", None))
         logger.info("幽幽子的守望任務已停止")
 
     async def _check_long_disconnect(self) -> None:
@@ -345,6 +347,11 @@ class SakuraDrift(commands.Cog):
             f"🌸 Bot 完全就緒於 {format_timestamp(now)} "
             f"（今日統計: 斷線 {stats['disconnect']} 次, 重連 {stats['reconnect']} 次）"
         )
+        # Pycord 2.6 不會呼叫 cog_load，因此在 on_ready 補上 session 與守望任務
+        if self.session is None or self.session.closed:
+            self.session = aiohttp.ClientSession()
+        if self.bg_task is None or self.bg_task.done():
+            self.bg_task = asyncio.create_task(self._check_long_disconnect())
 
 
 def setup(bot: discord.Bot):
