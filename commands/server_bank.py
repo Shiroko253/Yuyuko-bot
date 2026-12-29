@@ -135,18 +135,31 @@ class ServerBank(commands.Cog):
         deducted_bank = min(bank_balance, remaining) if remaining > 0 and bank_balance > 0 else 0.0
         if guild_id in personal_bank and user_id in personal_bank[guild_id]:
             personal_bank[guild_id][user_id]["balance"] -= deducted_bank
+        remaining -= deducted_bank
         recovered += deducted_bank
 
         vault = self.data_manager.server_vault.setdefault(guild_id, {}).setdefault("vault", {"total": 0.0, "contributions": {}})
         vault["total"] = round(vault.get("total", 0.0) + recovered, 2)
-        
-        personal_bank.setdefault(guild_id, {}).setdefault(user_id, {"balance": 0.0, "loan": None})
-        personal_bank[guild_id][user_id]["loan"] = None
+
+        remaining_due = round(amount_with_interest - recovered, 2)
+        user_bank = personal_bank.setdefault(guild_id, {}).setdefault(user_id, {"balance": 0.0, "loan": None})
+        if remaining_due <= 0:
+            user_bank["loan"] = None
+        else:
+            # 錢不夠時只收回已扣到的部分，未還清的債務繼續保留
+            interest_rate = float(loan.get("interest_rate") or 0.0)
+            divisor = 1.0 + interest_rate
+            loan["amount"] = remaining_due / divisor if divisor else remaining_due
+            loan["repaid"] = False
+            user_bank["loan"] = loan
         
         # 調整信譽
         self.adjust_credit(guild_id, user_id, -1, "逾期30天強制還款")
 
-        logger.info(f"🔴 強制還款: {user_id} 逾期 {days_overdue} 天，扣款 {deducted_hand + deducted_bank:.2f}")
+        logger.info(
+            f"🔴 強制還款: {user_id} 逾期 {days_overdue} 天，扣款 {deducted_hand + deducted_bank:.2f}，"
+            f"剩餘債務 {max(remaining_due, 0.0):.2f}"
+        )
 
     async def _send_penalty_dm(self, guild_id, user_id, loan, penalty_cycles, days_overdue, guild):
         """發送逾期懲罰 DM"""
