@@ -190,8 +190,11 @@ class WeatherMonitor(commands.Cog):
             logger.error(f"WeatherAPI 取得 {city} 失敗: {e}")
             return None
 
-    async def _do_weather_task(self):
-        logger.info("🌸 天氣整點推播開始（WeatherAPI）...")
+    async def _do_weather_task(self, send_message: bool = True):
+        if send_message:
+            logger.info("🌸 天氣整點推播開始（WeatherAPI）...")
+        else:
+            logger.info("🌸 天氣啟動本地預抓（不發送訊息）...")
         if not WEATHER_API_KEY:
             logger.error("WEATHER_API_KEY 未設定，跳過")
             return
@@ -224,6 +227,11 @@ class WeatherMonitor(commands.Cog):
                     results.append(data)
 
             if not results:
+                continue
+
+            if not send_message:
+                summary = ", ".join(f"{r['city']} {r.get('temp')}°C" for r in results)
+                logger.info(f"🌸 天氣啟動預抓完成（Guild {guild_id}）：{summary}")
                 continue
 
             scope = f"{region_label}" + (f" / {city}" if city else "（重點城市）")
@@ -287,15 +295,14 @@ class WeatherMonitor(commands.Cog):
 
     @tasks.loop(time=HOURLY_TIMES)
     async def weather_task(self):
-        await self._do_weather_task()
+        await self._do_weather_task(send_message=True)
 
     @weather_task.before_loop
     async def before_weather_task(self):
         await self.bot.wait_until_ready()
         if not self._startup_done:
             self._startup_done = True
-            logger.info("🌸 天氣：啟動首次推播...")
-            await self._do_weather_task()
+            await self._do_weather_task(send_message=False)
 
 
 def setup(bot: discord.Bot):

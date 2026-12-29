@@ -5,6 +5,7 @@ import json
 import yaml
 import sqlite3
 import copy  # [Debug 修復 #3] 引入 copy 模組用於深拷貝
+import threading
 from time import time
 from pathlib import Path  # [Debug 修復 #1] 引入 pathlib 處理絕對路徑
 from typing import Optional  # [Debug 修復 #2] 引入 Optional 相容 Python 3.9
@@ -79,6 +80,7 @@ BOT_STATUS_DEFAULT = {
     "history": {}
 }
 
+
 # ----------- 冥界資料管理之靈魂核心 -----------
 class SakuraDataManager:
     """管理幽幽子花園中的資料，猶如櫻瓣隨風飄舞"""
@@ -99,6 +101,7 @@ class SakuraDataManager:
 
         self._balance_lock: Optional[asyncio.Lock] = None
         self._save_lock: Optional[asyncio.Lock] = None
+        self._io_lock = threading.Lock()
         self.is_backing_up = False
 
         # 1. Economy - Balance, Vault, Bank
@@ -142,7 +145,7 @@ class SakuraDataManager:
 
         self.black_hole_users = set()
         self._init_db()
-        
+
         locations_path = f"{self.config_dir}/locations.json"
         self._initialize_json(locations_path, {
             "default_country": "US-California",
@@ -152,7 +155,7 @@ class SakuraDataManager:
             "default_country": "US-California",
             "regions": {},
         })
-        
+
         notify_cache_path = f"{self.data_dir}/notify_cache.json"
         self._initialize_json(notify_cache_path, {"air": {}, "weather": {}})
         self.notify_cache = self._load_json(
@@ -162,7 +165,7 @@ class SakuraDataManager:
             self.notify_cache["air"] = {}
         if "weather" not in self.notify_cache:
             self.notify_cache["weather"] = {}
-        
+
     def get_default_country(self) -> str:
         return self.locations.get("default_country") or "US-California"
 
@@ -201,7 +204,7 @@ class SakuraDataManager:
             g = region.get("group") or "Other"
             grouped.setdefault(g, []).append((key, region))
         return grouped
-    
+
     def get_air_cache(self, city: str) -> Optional[dict]:
         return (self.notify_cache.get("air") or {}).get(city)
 
@@ -351,11 +354,11 @@ class SakuraDataManager:
 
     @staticmethod
     def _save_json(file_path: str, data: dict):
+        tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             directory = os.path.dirname(file_path)
             if directory:
                 os.makedirs(directory, exist_ok=True)
-            tmp_path = f"{file_path}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=4, ensure_ascii=False)
                 f.flush()
@@ -363,6 +366,11 @@ class SakuraDataManager:
             os.replace(tmp_path, file_path)
         except Exception as e:
             logger.error(f"無法保存 JSON 檔案 {file_path}：{e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
     @staticmethod
     def _load_yaml(file_path: str, default: dict = None) -> dict:
@@ -377,11 +385,11 @@ class SakuraDataManager:
 
     @staticmethod
     def _save_yaml(file_path: str, data: dict):
+        tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             directory = os.path.dirname(file_path)
             if directory:
                 os.makedirs(directory, exist_ok=True)
-            tmp_path = f"{file_path}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 yaml.safe_dump(data, f, allow_unicode=True)
                 f.flush()
@@ -389,6 +397,11 @@ class SakuraDataManager:
             os.replace(tmp_path, file_path)
         except Exception as e:
             logger.error(f"無法保存 YAML 檔案 {file_path}：{e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
     def _init_db(self):
         self.db_path = os.path.join(self.config_dir, "sakura_bot.db")
@@ -417,20 +430,21 @@ class SakuraDataManager:
             logger.error(f"無法初始化資料庫：{e}")
 
     def _save_snapshot(self, snapshot: dict):
-        self._save_json(f"{self.economy_dir}/balance.json", snapshot["balance"])
-        self._save_json(f"{self.economy_dir}/server_vault.json", snapshot["server_vault"])
-        self._save_json(f"{self.economy_dir}/personal_bank.json", snapshot["personal_bank"])
-        self._save_json(f"{self.economy_dir}/credit.json", snapshot["credit"])
-        self._save_json(f"{self.game_state_dir}/blackjack.json", snapshot["blackjack_data"])
-        self._save_json(f"{self.game_state_dir}/invalid_bets.json", snapshot["invalid_bet_count"])
-        self._save_json(f"{self.bot_state_dir}/bot_status.json", snapshot["bot_status"])
-        self._save_json(f"{self.config_dir}/dm_messages.json", snapshot["dm_messages"])
-        self._save_json(f"{self.player_data_dir}/fishingbackpack.json", snapshot["fishingbackpack"])
-        self._save_yaml(f"{self.player_data_dir}/user_config.yml", snapshot["user_config"])
-        self._save_json(f"{self.data_dir}/guild_config.json", snapshot["guild_config"])
-        self._save_json(
-            f"{self.data_dir}/notify_cache.json",
-            snapshot["notify_cache"],
+        with self._io_lock:
+            self._save_json(f"{self.economy_dir}/balance.json", snapshot["balance"])
+            self._save_json(f"{self.economy_dir}/server_vault.json", snapshot["server_vault"])
+            self._save_json(f"{self.economy_dir}/personal_bank.json", snapshot["personal_bank"])
+            self._save_json(f"{self.economy_dir}/credit.json", snapshot["credit"])
+            self._save_json(f"{self.game_state_dir}/blackjack.json", snapshot["blackjack_data"])
+            self._save_json(f"{self.game_state_dir}/invalid_bets.json", snapshot["invalid_bet_count"])
+            self._save_json(f"{self.bot_state_dir}/bot_status.json", snapshot["bot_status"])
+            self._save_json(f"{self.config_dir}/dm_messages.json", snapshot["dm_messages"])
+            self._save_json(f"{self.player_data_dir}/fishingbackpack.json", snapshot["fishingbackpack"])
+            self._save_yaml(f"{self.player_data_dir}/user_config.yml", snapshot["user_config"])
+            self._save_json(f"{self.data_dir}/guild_config.json", snapshot["guild_config"])
+            self._save_json(
+                f"{self.data_dir}/notify_cache.json",
+                snapshot["notify_cache"],
             )
 
     def _build_snapshot(self) -> dict:

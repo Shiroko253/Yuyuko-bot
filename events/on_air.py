@@ -305,8 +305,11 @@ class AirQualityMonitor(commands.Cog):
             }
         return await self.fetch_omaq(city_name, lat, lon)
 
-    async def _do_check_air(self):
-        logger.info("🌸 空氣品質整點推播開始...")
+    async def _do_check_air(self, send_message: bool = True):
+        if send_message:
+            logger.info("🌸 空氣品質整點推播開始...")
+        else:
+            logger.info("🌸 空氣品質啟動本地預抓（不發送訊息）...")
         changed = False
 
         for guild_id, conf in list(self.data_manager.guild_config.items()):
@@ -336,6 +339,11 @@ class AirQualityMonitor(commands.Cog):
                     results.append(data)
 
             if not results:
+                continue
+
+            if not send_message:
+                summary = ", ".join(f"{r['city']} AQI {r['aqi']}" for r in results)
+                logger.info(f"🌸 空氣啟動預抓完成（Guild {guild_id}）：{summary}")
                 continue
 
             max_aqi = max(r["aqi"] for r in results)
@@ -383,15 +391,14 @@ class AirQualityMonitor(commands.Cog):
 
     @tasks.loop(time=HOURLY_TIMES)
     async def check_air(self):
-        await self._do_check_air()
+        await self._do_check_air(send_message=True)
 
     @check_air.before_loop
     async def before_check_air(self):
         await self.bot.wait_until_ready()
         if not self._startup_done:
             self._startup_done = True
-            logger.info("🌸 空氣：啟動首次推播...")
-            await self._do_check_air()
+            await self._do_check_air(send_message=False)
 
 
 def setup(bot: discord.Bot):

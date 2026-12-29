@@ -310,61 +310,89 @@ class Blackjack(commands.Cog):
     async def blackjack(self, ctx, bet: float = discord.Option(float, "下注金額 (幽靈幣)", min_value=1.0)):
         if not await self.data_manager.check_economy_enabled(ctx, "blackjack"):
             return
+        committed_ongoing = False
+        gid = None
+        uid = None
+        actual_bet = 0.0
+        dm = self.bot.data_manager
         try:
-            dm = self.bot.data_manager
-            if not await dm.check_backup_status(ctx, "blackjack"): return
+            if not await dm.check_backup_status(ctx, "blackjack"):
+                return
             if not ctx.guild:
                 await ctx.respond("21 點只能在伺服器裡玩哦～", ephemeral=True)
                 return
 
             bet = round(bet, 2)
-            uid = str(ctx.author.id); gid = str(ctx.guild.id)
+            uid = str(ctx.author.id)
+            gid = str(ctx.guild.id)
 
             async with dm.balance_lock:
-                if dm.blackjack_data.get(gid,{}).get(uid,{}).get("game_status") == "ongoing":
-                    await ctx.respond(embed=discord.Embed(title="🌸 靈魂還在跳舞！", description="你已經在進行一場櫻花舞了～", color=discord.Color.red()), ephemeral=True); return
-                
-                ub = round(dm.balance.get(gid,{}).get(uid,0), 2)
-                
+                if dm.blackjack_data.get(gid, {}).get(uid, {}).get("game_status") == "ongoing":
+                    await ctx.respond(
+                        embed=discord.Embed(
+                            title="🌸 靈魂還在跳舞！",
+                            description="你已經在進行一場櫻花舞了～",
+                            color=discord.Color.red(),
+                        ),
+                        ephemeral=True,
+                    )
+                    return
+
+                ub = round(dm.balance.get(gid, {}).get(uid, 0), 2)
                 is_gambler = dm.user_config.get(gid, {}).get(uid, {}).get("job") == "賭徒"
-                
+
                 # [被動重構] 賭徒的決定：實際扣除 3 倍本金
                 base_bet = bet
                 actual_bet = bet * 3 if is_gambler else bet
-                
+
                 if ub < actual_bet:
-                    await ctx.respond(embed=discord.Embed(
-                        title="🌸 幽靈幣不足，櫻花不開～ 🌸",
-                        description=f"你的幽靈幣只有 **{ub:.2f}**，無法下注 **{actual_bet:.2f}** 哦～",
-                        color=discord.Color.red()
-                    ), ephemeral=True); return
-                
-                game = BlackjackGame(); game.shuffle_deck()
+                    await ctx.respond(
+                        embed=discord.Embed(
+                            title="🌸 幽靈幣不足，櫻花不開～ 🌸",
+                            description=f"你的幽靈幣只有 **{ub:.2f}**，無法下注 **{actual_bet:.2f}** 哦～",
+                            color=discord.Color.red(),
+                        ),
+                        ephemeral=True,
+                    )
+                    return
+
+                game = BlackjackGame()
+                game.shuffle_deck()
                 pc, dc = game.deal_initial_cards()
                 dm.balance.setdefault(gid, {})[uid] = ub - actual_bet
-                
-                dm.blackjack_data.setdefault(gid,{})[uid] = {
-                    "player_cards": pc, "dealer_cards": dc, 
-                    "base_bet": base_bet, "actual_bet": actual_bet,
-                    "game_status": "ongoing", "double_down_used": False, "is_gambler": is_gambler
+
+                dm.blackjack_data.setdefault(gid, {})[uid] = {
+                    "player_cards": pc,
+                    "dealer_cards": dc,
+                    "base_bet": base_bet,
+                    "actual_bet": actual_bet,
+                    "game_status": "ongoing",
+                    "double_down_used": False,
+                    "is_gambler": is_gambler,
                 }
-                
+
                 pt = game.calculate_hand(pc)
                 if pt == 21:
                     m = 6 if is_gambler else 2.5
                     reward = round(base_bet * m, 2)
                     dm.balance[gid][uid] += reward
                     dm.blackjack_data[gid][uid]["game_status"] = "ended"
+                else:
+                    committed_ongoing = True
 
+            # 先 defer 避免 save_all_async() 耗時導致 Discord 3 秒互動逾時 (10062)
+            await ctx.defer()
             await dm.save_all_async()
 
             if pt == 21:
                 passive_text = "\n✨ **被動觸發：賭徒的決定** (Blackjack x6)" if is_gambler else ""
-                await ctx.respond(embed=discord.Embed(
-                    title="🌸 黑傑克！櫻花魂閃耀！🌸",
-                    description=f"**你的手牌:** {' '.join(pc)}\n\n幽幽子為你獻上 **{reward:.2f}** 幽靈幣的祝福～{passive_text}",
-                    color=discord.Color.gold()
-                ).set_footer(text="恭喜！櫻花灑滿冥界"))
+                await ctx.respond(
+                    embed=discord.Embed(
+                        title="🌸 黑傑克！櫻花魂閃耀！🌸",
+                        description=f"**你的手牌:** {' '.join(pc)}\n\n幽幽子為你獻上 **{reward:.2f}** 幽靈幣的祝福～{passive_text}",
+                        color=discord.Color.gold(),
+                    ).set_footer(text="恭喜！櫻花灑滿冥界")
+                )
                 return
 
             view = BlackjackButtons(game, dm, gid, uid)
@@ -377,12 +405,27 @@ class Blackjack(commands.Cog):
                     f"**總點數:** {pt} {game.progress_bar(pt)}\n\n"
                     f"**幽幽子的明牌:** {dc[0]}"
                 ),
-                color=discord.Color.from_rgb(255,182,193)
+                color=discord.Color.from_rgb(255, 182, 193),
             ).set_footer(text="選擇命運吧～櫻花舞只等你來")
-            
+
             response = await ctx.respond(embed=embed, view=view)
-            view.message = await response.original_response()
+            committed_ongoing = False
+            if isinstance(response, discord.Interaction):
+                view.message = await response.original_response()
+            else:
+                view.message = response
         except Exception as e:
+            if committed_ongoing and gid and uid:
+                try:
+                    async with dm.balance_lock:
+                        gd = dm.blackjack_data.get(gid, {}).get(uid, {})
+                        if gd.get("game_status") == "ongoing":
+                            dm.balance.setdefault(gid, {}).setdefault(uid, 0.0)
+                            dm.balance[gid][uid] = round(dm.balance[gid][uid] + actual_bet, 2)
+                            gd["game_status"] = "ended"
+                    await dm.save_all_async()
+                except Exception:
+                    logger.exception("Blackjack 狀態回滾失敗")
             logger.exception(f"Blackjack 失敗: {e}")
 
 
