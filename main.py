@@ -69,6 +69,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.guilds = True
 intents.members = True
+intents.voice_states = True
 
 bot = discord.Bot(intents=intents, auto_sync_commands=True)
 bot.commands_error_logger = commands_error_logger

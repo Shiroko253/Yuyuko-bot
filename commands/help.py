@@ -123,6 +123,22 @@ class HelpCog(commands.Cog):
                 ),
                 color=discord.Color.from_rgb(251, 178, 218)
             ),
+            "music": discord.Embed(
+                title="🎶 幽幽子的櫻花留聲機 🎶",
+                description=(
+                    "想聽歌的話，先走進語音頻道，再叫幽幽子過來吧～\n"
+                    "> `join` - 讓幽幽子進入你所在的語音頻道\n"
+                    "> `leave` - 停止播放、清空歌單並離開\n"
+                    "> `play` - 用歌名或連結點歌\n"
+                    "> `skip` - 跳過現在這首\n"
+                    "> `stop` - 停止並清空歌單，但先留在頻道\n"
+                    "> `queue` - 查看等等要唱的歌\n"
+                    "> `nowplaying` - 查看現在正在唱的歌\n"
+                    "> `pause` / `resume` - 暫停或繼續\n"
+                    "> `volume` - 調整音量，範圍 0 到 100"
+                ),
+                color=discord.Color.from_rgb(251, 178, 218)
+            ),
         }
         for embed in embed_dict.values():
             embed.set_footer(text=footer_comment)
@@ -140,6 +156,7 @@ class HelpCog(commands.Cog):
             discord.SelectOption(label="管理權杖", description="只有管理員能用的命令唷", value="admin", emoji="🔒"),
             discord.SelectOption(label="釣魚娛樂", description="放鬆心情，釣魚好運來", value="fishing", emoji="🎣"),
             discord.SelectOption(label="賭場遊戲", description="挑戰運氣和膽識！", value="gambling", emoji="🎰"),
+            discord.SelectOption(label="櫻花留聲機", description="在語音頻道點歌聽歌", value="music", emoji="🎶"),
         ]
         if is_author or is_admin:
             options.append(

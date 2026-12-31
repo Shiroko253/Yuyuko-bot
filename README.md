@@ -71,6 +71,18 @@ Optional extras:
 
 The AI chat path uses Groq's OpenAI-compatible API, keeps conversation history short for the free-tier 8K TPM budget, and falls back across keys/models when rate-limited.
 
+### Voice music host setup
+
+Song playback needs FFmpeg and libopus on the host, plus the Python packages already listed in `requirements.txt` (`PyNaCl`, `yt-dlp`). On Debian/Ubuntu:
+
+```bash
+sudo apt update
+sudo apt install -y ffmpeg libopus0
+python3 -m pip install -r requirements.txt
+```
+
+`ffmpeg` must be on `PATH`. The bot loads `libopus.so.0` when the music cog starts.
+
 ---
 
 ## 💤 Current Status & Architecture
@@ -153,6 +165,25 @@ If you are a developer, here is what keeps her soul intact:
 | `/fish_back` | Show your catch (Sorted by rarity) | `/fish_back` |
 | `/fish_shop` | Sell the trash... I mean, treasure | `/fish_shop` |
 | `/fish_rates` | Check the exact fishing odds | `/fish_rates` |
+
+### 🎶 Voice music
+
+Join a voice channel first. `/play` can also pull Yuyuko in if she is not connected yet.
+
+| Command | Description | Usage |
+| :--- | :--- | :--- |
+| `/join` | Join your current voice channel | `/join` |
+| `/leave` | Stop, clear the queue, and disconnect | `/leave` |
+| `/play` | Search a song name or play a URL | `/play 歌名` |
+| `/skip` | Skip the current song | `/skip` |
+| `/stop` | Stop and clear the queue, stay connected | `/stop` |
+| `/queue` | Show the upcoming songs | `/queue` |
+| `/nowplaying` | Show the current song | `/nowplaying` |
+| `/pause` | Pause playback | `/pause` |
+| `/resume` | Resume playback | `/resume` |
+| `/volume` | Set volume from 0 to 100 | `/volume 40` |
+
+Yuyuko disconnects after about 3 minutes with nothing playing, or when no listeners remain in the channel.
 
 ### 🎲 Gambling (Risk it for snacks)
 

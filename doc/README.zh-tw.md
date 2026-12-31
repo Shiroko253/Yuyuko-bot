@@ -69,6 +69,18 @@ GROQ_BASE_URL=https://api.groq.com/openai/v1
 
 AI 對話已改走 Groq 的 OpenAI 相容 API。系統會限制對話歷史長度以符合免費方案約 8K TPM，並在速率限制時輪替金鑰與備援模型；若全部都被限流，會回覆友善的繁體中文提示。
 
+### 語音播放主機準備
+
+播放歌曲需要主機安裝 FFmpeg 與 libopus，以及 `requirements.txt` 裡的 `PyNaCl`、`yt-dlp`。Debian / Ubuntu：
+
+```bash
+sudo apt update
+sudo apt install -y ffmpeg libopus0
+python3 -m pip install -r requirements.txt
+```
+
+`ffmpeg` 必須能在 `PATH` 裡找到。音樂模組啟動時會載入 `libopus.so.0`。
+
 ---
 
 ## 💤 現有狀態與底層架構
@@ -151,6 +163,25 @@ AI 對話已改走 Groq 的 OpenAI 相容 API。系統會限制對話歷史長�
 | `/fish_back` | 查看漁獲背包 (按稀有度排序) | `/fish_back` |
 | `/fish_shop` | 出售漁獲 (把垃圾換成錢) | `/fish_shop` |
 | `/fish_rates` | 查看精確的釣魚機率分布 | `/fish_rates` |
+
+### 🎶 語音點歌
+
+請先進入語音頻道。若幽幽子還沒進來，`/play` 也會把她叫過去。
+
+| 指令 | 說明 | 用法範例 |
+| :--- | :--- | :--- |
+| `/join` | 進入你所在的語音頻道 | `/join` |
+| `/leave` | 停止播放、清空歌單並離開 | `/leave` |
+| `/play` | 用歌名或連結點歌 | `/play 歌名` |
+| `/skip` | 跳過現在這首 | `/skip` |
+| `/stop` | 停止並清空歌單，但留在頻道 | `/stop` |
+| `/queue` | 查看等等要唱的歌 | `/queue` |
+| `/nowplaying` | 查看現在正在唱的歌 | `/nowplaying` |
+| `/pause` | 暫停播放 | `/pause` |
+| `/resume` | 繼續播放 | `/resume` |
+| `/volume` | 調整音量，範圍 0 到 100 | `/volume 40` |
+
+大約 3 分鐘沒有播放，或語音頻道裡沒有聽眾時，幽幽子會自己離開。
 
 ### 🎲 賭博 (為了零食冒險)
 
