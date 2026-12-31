@@ -40,6 +40,7 @@ class FishingButtons(discord.ui.View):
         self.main_job = main_job
         self.sub_job = sub_job
         self.original_message = None
+        self._saved = False
 
         # 如果是空軍，移除「保存漁獲」按鈕
         if self.latest_fish_data.get("is_empty_handed"):
@@ -68,6 +69,7 @@ class FishingButtons(discord.ui.View):
         # [修復] 獲取 commands_error_logger
         commands_error_logger = logging.getLogger("SakuraBot.CommandsError")
         
+        self._saved = False
         try:
             for item in self.children: item.disabled = True
             button.label = "幽幽子撒櫻花漁網中..."
@@ -144,7 +146,14 @@ class FishingButtons(discord.ui.View):
         
         user_id = str(interaction.user.id)
         guild_id = str(interaction.guild.id) if interaction.guild else "DM"
-        
+
+        if self._saved:
+            await interaction.response.send_message("🌸 這條漁獲已經封存過了哦～", ephemeral=True)
+            return
+        # 在任何 await 之前先標記，避免連點重複保存同一條魚
+        self._saved = True
+        written = False
+
         try:
             button.disabled = True
             button.label = "封存中..."
@@ -161,6 +170,7 @@ class FishingButtons(discord.ui.View):
             fishing_data = self.data_manager.fishingbackpack
             async with self.data_manager.balance_lock:
                 fishing_data.setdefault(user_id, {}).setdefault(guild_id, {"fishes": []})["fishes"].append(fish_record)
+            written = True
             
             await self.data_manager.save_all_async()
 
@@ -172,13 +182,18 @@ class FishingButtons(discord.ui.View):
             
         except discord.NotFound:
             logger.warning(f"用戶 {user_id} 的釣魚訊息已被刪除，無法保存漁獲")
+            if not written:
+                self._saved = False
         except discord.HTTPException as e:
             logger.error(f"保存漁獲時 Discord API 錯誤: {e}")
             try:
-                button.disabled = False
-                button.label = "💾 保存櫻花漁獲"
-                button.style = discord.ButtonStyle.blurple
-                await interaction.edit_original_response(view=self)
+                # 只有資料尚未寫入時才重新開放按鈕
+                if not written:
+                    self._saved = False
+                    button.disabled = False
+                    button.label = "💾 保存櫻花漁獲"
+                    button.style = discord.ButtonStyle.blurple
+                    await interaction.edit_original_response(view=self)
                 
                 error_embed = discord.Embed(
                     title="❌ 保存漁獲失敗",
@@ -200,12 +215,14 @@ class FishingButtons(discord.ui.View):
         except Exception as e:
             logger.error(f"保存漁獲時發生嚴重錯誤: {e}", exc_info=True)
             
-            # 嘗試恢復按鈕狀態
+            # 嘗試恢復按鈕狀態（只有資料尚未寫入時）
             try:
-                button.disabled = False
-                button.label = "💾 保存櫻花漁獲"
-                button.style = discord.ButtonStyle.blurple
-                await interaction.edit_original_response(view=self)
+                if not written:
+                    self._saved = False
+                    button.disabled = False
+                    button.label = "💾 保存櫻花漁獲"
+                    button.style = discord.ButtonStyle.blurple
+                    await interaction.edit_original_response(view=self)
             except Exception as e2:
                 # [修復] 記錄恢復按鈕失敗的錯誤
                 commands_error_logger.error(

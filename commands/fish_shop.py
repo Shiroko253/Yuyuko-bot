@@ -53,6 +53,16 @@ class ConfirmSellView(discord.ui.View):
         self.original_user_id = original_user_id
         self.cog = fish_shop_cog
         self.page = page
+        self._handled = False
+
+    async def _reply(self, interaction: Interaction, **kwargs):
+        # defer 之後改用 edit_original_response，避免互動逾時 (10062)
+        try:
+            await interaction.edit_original_response(**kwargs)
+        except discord.HTTPException:
+            await interaction.followup.send(
+                content=kwargs.get("content"), embed=kwargs.get("embed"), ephemeral=True
+            )
 
     @discord.ui.button(label="🌸 確認售出櫻花漁獲", style=discord.ButtonStyle.green)
     async def confirm_sell(self, button: discord.ui.Button, interaction: Interaction):
@@ -62,13 +72,22 @@ class ConfirmSellView(discord.ui.View):
             )
             return
 
+        if self._handled:
+            await interaction.response.send_message("🌸 這筆販售已經處理過了哦～", ephemeral=True)
+            return
+        self._handled = True
+        self.stop()
+
         try:
+            # 先 defer，避免 sell_fish 內的 save_all_async 耗時導致互動逾時 (10062)
+            await interaction.response.defer()
             result = await self.cog.sell_fish(
                 interaction.user.id, interaction.guild.id, self.fish_index
             )
 
             if not result["success"]:
-                await interaction.response.edit_message(
+                await self._reply(
+                    interaction,
                     content=f"❌ {result['message']}", embed=None, view=None
                 )
                 return
@@ -78,7 +97,8 @@ class ConfirmSellView(discord.ui.View):
             remaining_fishes = result["remaining_fishes"]
 
             if remaining_fishes == 0:
-                await interaction.response.edit_message(
+                await self._reply(
+                    interaction,
                     content=(
                         f"🌸 成功售出 **{fish['name']}**，獲得 **{price:,}** 幽靈幣！\n\n"
                         f"目前已無漁獲可販售，幽幽子祝你櫻花湖大豐收～"
@@ -95,14 +115,16 @@ class ConfirmSellView(discord.ui.View):
             await sell_view.setup_components(interaction.user.id, interaction.guild.id)
             embed = await sell_view.get_updated_embed(interaction.user.id, interaction.guild.id)
 
-            await interaction.response.edit_message(
+            await self._reply(
+                interaction,
                 content=f"🌸 成功售出 **{fish['name']}**，獲得 **{price:,}** 幽靈幣！",
                 embed=embed, view=sell_view
             )
 
         except Exception as e:
             logger.error(f"售出漁獲時發生錯誤: {e}", exc_info=True)
-            await interaction.response.edit_message(
+            await self._reply(
+                interaction,
                 content="❌ 啊呀…櫻花瓣在交易時散落了，請稍後再試～",
                 embed=None, view=None
             )
@@ -114,6 +136,10 @@ class ConfirmSellView(discord.ui.View):
                 "🌸 這不是你的櫻花魚市，幽幽子會阻止你哦～", ephemeral=True
             )
             return
+        if self._handled:
+            await interaction.response.send_message("🌸 這筆販售已經處理過了哦～", ephemeral=True)
+            return
+        self._handled = True
 
         sell_view = FishSellView(self.original_user_id, self.cog, page=self.page)
         await sell_view.setup_components(interaction.user.id, interaction.guild.id)
@@ -342,37 +368,35 @@ class FishShop(commands.Cog):
             return {"success": False, "message": "幽幽子正在備份，請稍候再售出～"}
 
         try:
-            # [Debug 修復 #3] 徹底重構：全部改為記憶體操作，統一保存！
-            
-            # Step 1: 從記憶體讀取漁獲
-            fishing_data = self.data_manager.fishingbackpack
-            user_fishes = (
-                fishing_data
-                .get(user_id_str, {})
-                .get(guild_id_str, {})
-                .get("fishes", [])
-            )
-
-            if fish_index >= len(user_fishes) or fish_index < 0:
-                return {"success": False, "message": "櫻花漁獲不存在，可能已被售出～"}
-
-            fish = user_fishes[fish_index]
-            price = calculate_fish_price(fish)
-
-            if price == 0:
-                return {"success": False, "message": "櫻花漁獲資料錯誤，幽幽子暫時無法售出！"}
-
-            # Step 2: 取 balance_lock，同時修改 balance (加錢) 和 fishingbackpack (移除魚)
+            # 檢查、讀取、計價、移除魚、加錢全部在同一把 balance_lock 內完成，
+            # 並且先移除魚再加錢，避免連點造成重複售出或用錯價格。
             async with self.data_manager.balance_lock:
-                # 加錢
+                fishing_data = self.data_manager.fishingbackpack
+                user_fishes = (
+                    fishing_data
+                    .get(user_id_str, {})
+                    .get(guild_id_str, {})
+                    .get("fishes", [])
+                )
+
+                if fish_index >= len(user_fishes) or fish_index < 0:
+                    return {"success": False, "message": "櫻花漁獲不存在，可能已被售出～"}
+
+                fish = user_fishes[fish_index]
+                price = calculate_fish_price(fish)
+
+                if price == 0:
+                    return {"success": False, "message": "櫻花漁獲資料錯誤，幽幽子暫時無法售出！"}
+
+                # 先移除魚
+                user_fishes.pop(fish_index)
+
+                # 再加錢
                 if guild_id_str not in self.data_manager.balance:
                     self.data_manager.balance[guild_id_str] = {}
                 if user_id_str not in self.data_manager.balance[guild_id_str]:
                     self.data_manager.balance[guild_id_str][user_id_str] = 0
                 self.data_manager.balance[guild_id_str][user_id_str] += price
-                
-                # 移除魚
-                user_fishes.pop(fish_index)
 
             # Step 3: 鎖釋放後，統一呼叫 save_all_async 保存所有數據 (包含 balance 和 fishingbackpack)
             await self.data_manager.save_all_async()
