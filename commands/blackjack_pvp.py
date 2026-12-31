@@ -136,7 +136,9 @@ class ChallengeView(discord.ui.View):
         if self.responded:
             await interaction.response.send_message("挑戰已回應！", ephemeral=True)
             return
-        
+
+        if not await self.cog.data_manager.check_economy_enabled(interaction, "blackjack_pvp"):
+            return
         if not await self.cog.data_manager.check_backup_status(interaction, "blackjack_pvp_accept"):
             return
 
@@ -203,48 +205,84 @@ class ChallengeView(discord.ui.View):
             inline=False)
         await interaction.followup.send(embed=embed, view=loan_view, ephemeral=True)
 
-    async def start_pvp_game(self, interaction):
+    async def start_pvp_game(self, interaction, loan_rollback=None):
         guild_id = str(interaction.guild.id)
         challenger_id = str(self.challenger.id)
         opponent_id = str(self.opponent.id)
-        
+
         challenger_job = self.cog.get_player_job(guild_id, challenger_id)
         opponent_job = self.cog.get_player_job(guild_id, opponent_id)
-        
+
         challenger_actual_bet = self.bet_amount * 3 if challenger_job == "賭徒" else self.bet_amount
         opponent_actual_bet = self.bet_amount * 3 if opponent_job == "賭徒" else self.bet_amount
 
+        start_error = None
+        deducted = False
         async with self.cog.data_manager.balance_lock:
             balance = self.cog.data_manager.balance
-            if balance.get(guild_id, {}).get(challenger_id, 0.0) < challenger_actual_bet:
-                await interaction.followup.send(
-                    f"❌ {self.challenger.mention} 餘額不足！需要 **{challenger_actual_bet:.2f}** 幽靈幣",
-                    ephemeral=True)
-                return
-            if balance.get(guild_id, {}).get(opponent_id, 0.0) < opponent_actual_bet:
-                await interaction.followup.send(
-                    f"❌ {self.opponent.mention} 餘額不足！需要 **{opponent_actual_bet:.2f}** 幽靈幣",
-                    ephemeral=True)
-                return
-            balance.setdefault(guild_id, {}).setdefault(challenger_id, 0.0)
-            balance.setdefault(guild_id, {}).setdefault(opponent_id, 0.0)
-            balance[guild_id][challenger_id] -= challenger_actual_bet
-            balance[guild_id][opponent_id] -= opponent_actual_bet
+            # 在鎖內重新確認挑戰仍有效，且雙方都不在其他遊戲中
+            if self.challenge_key not in pvp_manager.pending_challenges:
+                start_error = "❌ 這個挑戰已經失效了！"
+            elif pvp_manager.is_player_in_game(challenger_id) or pvp_manager.is_player_in_game(opponent_id):
+                start_error = "❌ 有玩家正在進行其他遊戲，無法開始對戰！"
+            elif balance.get(guild_id, {}).get(challenger_id, 0.0) < challenger_actual_bet:
+                start_error = f"❌ {self.challenger.mention} 餘額不足！需要 **{challenger_actual_bet:.2f}** 幽靈幣"
+            elif balance.get(guild_id, {}).get(opponent_id, 0.0) < opponent_actual_bet:
+                start_error = f"❌ {self.opponent.mention} 餘額不足！需要 **{opponent_actual_bet:.2f}** 幽靈幣"
+            else:
+                balance.setdefault(guild_id, {}).setdefault(challenger_id, 0.0)
+                balance.setdefault(guild_id, {}).setdefault(opponent_id, 0.0)
+                balance[guild_id][challenger_id] -= challenger_actual_bet
+                balance[guild_id][opponent_id] -= opponent_actual_bet
+                deducted = True
+                # 在同一把鎖內登記遊戲，避免兩場遊戲同時開始
+                game = pvp_manager.start_game(guild_id, challenger_id, opponent_id, self.bet_amount)
+                game.actual_bet_p1 = challenger_actual_bet
+                game.actual_bet_p2 = opponent_actual_bet
+                pvp_manager.accept_challenge(self.challenge_key)
 
-        await self.cog.data_manager.save_all_async()
+        if start_error is not None:
+            if loan_rollback is not None:
+                await loan_rollback()
+            await interaction.followup.send(start_error, ephemeral=True)
+            return False
 
-        game = pvp_manager.start_game(guild_id, challenger_id, opponent_id, self.bet_amount)
-        game.actual_bet_p1 = challenger_actual_bet
-        game.actual_bet_p2 = opponent_actual_bet
         game.deal_initial_cards()
 
-        game_view = PVPGameView(self.cog, game, guild_id, self.challenger, self.opponent, getattr(game, "game_key", guild_id))
-        embed = self._create_game_embed(game)
-        await interaction.edit_original_response(
-            content=f"🌸⚔️ **遊戲開始！** {self.challenger.mention} 輪到你操作了！",
-            embed=embed, view=game_view)
+        try:
+            await self.cog.data_manager.save_all_async()
+            game_view = PVPGameView(self.cog, game, guild_id, self.challenger, self.opponent, getattr(game, "game_key", guild_id))
+            embed = self._create_game_embed(game)
+            await interaction.edit_original_response(
+                content=f"🌸⚔️ **遊戲開始！** {self.challenger.mention} 輪到你操作了！",
+                embed=embed, view=game_view)
+            game_view.message = await interaction.original_response()
+        except Exception:
+            # 遊戲畫面送不出去：退還雙方實際扣除的賭注，並移除遊戲
+            logger.error("PVP 遊戲開始失敗，退還雙方賭注", exc_info=True)
+            async with self.cog.data_manager.balance_lock:
+                if deducted and not game.game_over:
+                    balance = self.cog.data_manager.balance
+                    balance.setdefault(guild_id, {}).setdefault(challenger_id, 0.0)
+                    balance.setdefault(guild_id, {}).setdefault(opponent_id, 0.0)
+                    balance[guild_id][challenger_id] += challenger_actual_bet
+                    balance[guild_id][opponent_id] += opponent_actual_bet
+                    game.game_over = True
+                pvp_manager.end_game(game.game_key)
+            if loan_rollback is not None:
+                await loan_rollback()
+            try:
+                await self.cog.data_manager.save_all_async()
+            except Exception:
+                logger.error("PVP 退款保存失敗", exc_info=True)
+            try:
+                await interaction.followup.send("❌ 遊戲開始失敗，已退還雙方賭注。", ephemeral=True)
+            except Exception:
+                pass
+            return False
         self.stop()
         logger.info(f"PVP 遊戲開始: {challenger_id} vs {opponent_id}, 賭注: {self.bet_amount:.2f}")
+        return True
 
     def _create_game_embed(self, game):
         p1_total = game.calculate_hand(game.player1_cards)
@@ -297,68 +335,173 @@ class LoanConfirmView(discord.ui.View):
         self.loan_amount = loan_amount
         self.responded = False
 
+    def _loan_error_locked(self, guild_id, user_id):
+        """在 balance_lock 內依櫻花金庫規則重新檢查是否可以借貸。"""
+        dm = self.cog.data_manager
+        if user_id in dm.server_vault.get(guild_id, {}).get("blacklist", []):
+            return "你在黑名單中，無法借貸參賽。"
+        credit_score = dm.credit.get(guild_id, {}).get(user_id, {}).get("score", 10)
+        if credit_score <= 0:
+            return "信譽歸零，無法借貸參賽。"
+        vault_total = dm.server_vault.get(guild_id, {}).get("vault", {}).get("total", 0.0)
+        if vault_total < self.loan_amount:
+            return f"國庫餘額不足 (只有 {vault_total:.2f})，無法借貸參賽。"
+        return None
+
+    async def _rollback_loan(self, guild_id, user_id, snapshot):
+        """遊戲沒能開始時，撤回這次借貸。"""
+        import copy
+        dm = self.cog.data_manager
+        async with dm.balance_lock:
+            dm.server_vault.setdefault(guild_id, {}).setdefault("vault", {"total": 0.0})
+            dm.server_vault[guild_id]["vault"]["total"] += self.loan_amount
+            dm.balance.setdefault(guild_id, {}).setdefault(user_id, 0.0)
+            dm.balance[guild_id][user_id] -= self.loan_amount
+            dm.personal_bank.setdefault(guild_id, {}).setdefault(user_id, {"balance": 0.0, "loan": None})
+            dm.personal_bank[guild_id][user_id]["loan"] = copy.deepcopy(snapshot["loan"])
+            if snapshot["credit_changed"]:
+                dm.credit.setdefault(guild_id, {}).setdefault(user_id, {"score": 10})["score"] = snapshot["credit_score"]
+                if snapshot["was_blacklisted"]:
+                    bl = dm.server_vault[guild_id].setdefault("blacklist", [])
+                    if user_id not in bl:
+                        bl.append(user_id)
+        try:
+            await dm.save_all_async()
+        except Exception:
+            logger.error("PVP 借貸回滾保存失敗", exc_info=True)
+        logger.info(f"PVP 借貸已回滾: {user_id} {self.loan_amount:.2f}")
+
     @discord.ui.button(label="確認借貸", style=discord.ButtonStyle.success, emoji="💰")
     async def confirm_loan(self, button, interaction):
         if self.responded:
             return
-        
+
+        if not await self.cog.data_manager.check_economy_enabled(interaction, "blackjack_pvp"):
+            return
         if not await self.cog.data_manager.check_backup_status(interaction, "blackjack_pvp_loan"):
             return
 
         self.responded = True
         await interaction.response.defer()
         try:
+            import copy
+            from commands.server_bank import calculate_interest_rate
+
             guild_id = str(interaction.guild.id)
             user_id = str(interaction.user.id)
+            dm = self.cog.data_manager
 
-            # [終極優化] 直接引用記憶體中的字典，統一上鎖修改，最後一次性保存！
-            personal_bank = self.cog.data_manager.personal_bank
-            server_vault = self.cog.data_manager.server_vault
-            balance = self.cog.data_manager.balance
+            personal_bank = dm.personal_bank
+            server_vault = dm.server_vault
+            balance = dm.balance
 
-            async with self.cog.data_manager.balance_lock:
-                # 1. 修改國庫
-                if guild_id not in server_vault: server_vault[guild_id] = {"vault": {"total": 0.0}}
-                server_vault[guild_id]["vault"]["total"] -= self.loan_amount
-                
-                # 2. 修改玩家餘額
-                if guild_id not in balance: balance[guild_id] = {}
-                if user_id not in balance[guild_id]: balance[guild_id][user_id] = 0.0
-                balance[guild_id][user_id] += self.loan_amount
-                
-                # 3. 修改私人銀行借貸紀錄
-                if guild_id not in personal_bank: personal_bank[guild_id] = {}
-                if user_id not in personal_bank[guild_id]: personal_bank[guild_id][user_id] = {"balance": 0.0, "loan": None}
-                
-                tz = ZoneInfo('Asia/Taipei')
-                current_time = datetime.now(tz)
-                loan_data = personal_bank[guild_id][user_id].get("loan")
-                
-                if loan_data and not loan_data.get("repaid"):
-                    loan_data["amount"] += self.loan_amount
-                    loan_data["last_borrowed_at"] = current_time.isoformat()
-                    loan_data["due_date"] = (current_time + timedelta(days=5)).isoformat()
-                    loan_data["purpose"] = "blackjack_pvp"
-                else:
-                    loan_data = {
-                        "amount": self.loan_amount, "interest_rate": 0.1,
-                        "borrowed_at": current_time.isoformat(),
-                        "due_date": (current_time + timedelta(days=5)).isoformat(),
-                        "repaid": False, "last_penalty_cycle": 0, "purpose": "blackjack_pvp"
+            loan_error = None
+            snapshot = None
+            loan_applied = False
+            game_started = False
+            start_called = False
+            async with dm.balance_lock:
+                # 借貸前在鎖內重新檢查黑名單、信譽與國庫餘額
+                loan_error = self._loan_error_locked(guild_id, user_id)
+                if loan_error is None:
+                    if guild_id not in personal_bank: personal_bank[guild_id] = {}
+                    if user_id not in personal_bank[guild_id]: personal_bank[guild_id][user_id] = {"balance": 0.0, "loan": None}
+                    prev_loan = personal_bank[guild_id][user_id].get("loan")
+                    snapshot = {
+                        "loan": copy.deepcopy(prev_loan),
+                        "credit_score": dm.credit.get(guild_id, {}).get(user_id, {}).get("score", 10),
+                        "credit_changed": False,
+                        "was_blacklisted": user_id in server_vault.get(guild_id, {}).get("blacklist", []),
                     }
-                personal_bank[guild_id][user_id]["loan"] = loan_data
+
+                    interest_rate = calculate_interest_rate(self.loan_amount)
+
+                    # 1. 修改國庫
+                    if guild_id not in server_vault: server_vault[guild_id] = {"vault": {"total": 0.0}}
+                    server_vault[guild_id]["vault"]["total"] -= self.loan_amount
+
+                    # 2. 修改玩家餘額
+                    if guild_id not in balance: balance[guild_id] = {}
+                    if user_id not in balance[guild_id]: balance[guild_id][user_id] = 0.0
+                    balance[guild_id][user_id] += self.loan_amount
+
+                    # 3. 修改私人銀行借貸紀錄（與櫻花金庫相同規則）
+                    tz = ZoneInfo('Asia/Taipei')
+                    current_time = datetime.now(tz)
+                    loan_data = prev_loan
+
+                    if loan_data and not loan_data.get("repaid"):
+                        # 有未還貸款時再次借貸，扣信譽 3 分
+                        bank_cog = self.cog.bot.get_cog("ServerBank")
+                        if bank_cog is not None:
+                            bank_cog.adjust_credit(guild_id, user_id, -3, "有未還貸款時再次借貸")
+                        else:
+                            dm.credit.setdefault(guild_id, {}).setdefault(user_id, {"score": 10})
+                            old_score = dm.credit[guild_id][user_id].get("score", 10)
+                            dm.credit[guild_id][user_id]["score"] = max(0, min(10, old_score - 3))
+                            if dm.credit[guild_id][user_id]["score"] <= 0:
+                                bl = server_vault[guild_id].setdefault("blacklist", [])
+                                if user_id not in bl:
+                                    bl.append(user_id)
+                        snapshot["credit_changed"] = True
+
+                        old_amount = loan_data["amount"]
+                        new_total = old_amount + self.loan_amount
+                        old_rate = float(loan_data.get("interest_rate") or 0.0)
+                        loan_data["interest_rate"] = round((old_amount * old_rate + self.loan_amount * interest_rate) / new_total, 4) if new_total else interest_rate
+                        loan_data["amount"] = new_total
+                        loan_data["last_borrowed_at"] = current_time.isoformat()
+                        # 已逾期的債務不重設期限
+                        overdue = False
+                        try:
+                            due = datetime.fromisoformat(loan_data["due_date"])
+                            if due.tzinfo is None:
+                                due = due.replace(tzinfo=tz)
+                            overdue = (current_time - due).days >= 0
+                        except (TypeError, ValueError, KeyError):
+                            overdue = False
+                        if not overdue:
+                            loan_data["due_date"] = (current_time + timedelta(days=5)).isoformat()
+                        loan_data["purpose"] = "blackjack_pvp"
+                    else:
+                        loan_data = {
+                            "amount": self.loan_amount, "interest_rate": interest_rate,
+                            "borrowed_at": current_time.isoformat(),
+                            "due_date": (current_time + timedelta(days=5)).isoformat(),
+                            "repaid": False, "last_penalty_cycle": 0, "purpose": "blackjack_pvp"
+                        }
+                    personal_bank[guild_id][user_id]["loan"] = loan_data
+
+            if loan_error is not None:
+                await interaction.followup.send(loan_error, ephemeral=True)
+                self.stop()
+                return
 
             # [終極優化] 鎖釋放後，呼叫一次 save_all_async，三個經濟檔案會一起被深拷貝並安全寫入！
-            await self.cog.data_manager.save_all_async()
+            await dm.save_all_async()
 
-            await self.challenge_view.start_pvp_game(self.interaction)
-            await interaction.followup.send(embed=discord.Embed(
-                title="🌸 借貸成功！",
-                description=f"你已借貸 **{self.loan_amount:.2f}** 幽靈幣，遊戲即將開始！",
-                color=discord.Color.gold()), ephemeral=True)
-            logger.info(f"PVP 借貸: {user_id} 借貸 {self.loan_amount:.2f}")
+            async def rollback():
+                await self._rollback_loan(guild_id, user_id, snapshot)
+
+            loan_applied = True
+            start_called = True
+            started = await self.challenge_view.start_pvp_game(self.interaction, loan_rollback=rollback)
+            game_started = bool(started)
+            if started:
+                await interaction.followup.send(embed=discord.Embed(
+                    title="🌸 借貸成功！",
+                    description=f"你已借貸 **{self.loan_amount:.2f}** 幽靈幣，遊戲即將開始！",
+                    color=discord.Color.gold()), ephemeral=True)
+                logger.info(f"PVP 借貸: {user_id} 借貸 {self.loan_amount:.2f}")
+            else:
+                await interaction.followup.send("遊戲沒能開始，這次借貸已取消。", ephemeral=True)
         except Exception as e:
             logger.error(f"借貸失敗: {e}", exc_info=True)
+            if loan_applied and not start_called and snapshot is not None:
+                try:
+                    await self._rollback_loan(guild_id, user_id, snapshot)
+                except Exception:
+                    logger.error("PVP 借貸回滾失敗", exc_info=True)
             await interaction.followup.send("❌ 借貸失敗，請稍後再試", ephemeral=True)
         self.stop()
 
@@ -373,6 +516,7 @@ class LoanConfirmView(discord.ui.View):
         self.stop()
 
 
+
 class PVPGameView(discord.ui.View):
     def __init__(self, cog, game, guild_id, player1, player2, game_key=None):
         super().__init__(timeout=180)
@@ -384,6 +528,16 @@ class PVPGameView(discord.ui.View):
         self.player2 = player2
         self.current_turn = game.player1_id
         self.message = None
+        # 同一局的所有操作（抽牌、停牌、結算、超時）序列化，確保只結算一次
+        self._action_lock = asyncio.Lock()
+
+    async def _economy_available(self, interaction) -> bool:
+        dm = self.cog.data_manager
+        if not await dm.check_economy_enabled(interaction, "blackjack_pvp"):
+            return False
+        if not await dm.check_backup_status(interaction, "blackjack_pvp"):
+            return False
+        return True
 
     async def interaction_check(self, interaction):
         user_id = str(interaction.user.id)
@@ -438,6 +592,9 @@ class PVPGameView(discord.ui.View):
         return self.cog.data_manager.user_config.get(self.guild_id, {}).get(user_id, {}).get("job", "普通")
 
     async def end_game(self, interaction, winner_id, reason):
+        # 呼叫端必須已持有 self._action_lock
+        if self.game.game_over:
+            return
         self.game.game_over = True
         self.game.winner = winner_id
         p1_job = self.get_player_job(self.game.player1_id)
@@ -473,7 +630,10 @@ class PVPGameView(discord.ui.View):
         elif winner_id == self.game.player2_id:
             result_text = f"🎉 {self.player2.mention} 獲勝！獲得 **{win_amount:.2f}** 幽靈幣"
         else:
-            result_text = f"🤝 平手！雙方各退回 **{self.game.bet_amount:.2f}** 幽靈幣"
+            result_text = (
+                f"🤝 平手！{self.player1.mention} 退回 **{self.game.actual_bet_p1:.2f}**、"
+                f"{self.player2.mention} 退回 **{self.game.actual_bet_p2:.2f}** 幽靈幣"
+            )
 
         for item in self.children:
             item.disabled = True
@@ -522,7 +682,10 @@ class PVPGameView(discord.ui.View):
                 reward_text += "\n🎰🔥 **賭徒對決：** 雙方各壓 ×3，勝者通吃！"
             embed.add_field(name="💰 獎勵", value=reward_text, inline=False)
         else:
-            embed.add_field(name="💰 退款", value=f"雙方各退回 **{self.game.bet_amount:.2f}** 幽靈幣", inline=False)
+            embed.add_field(name="💰 退款", value=(
+                f"{self.player1.display_name} 退回 **{self.game.actual_bet_p1:.2f}** 幽靈幣\n"
+                f"{self.player2.display_name} 退回 **{self.game.actual_bet_p2:.2f}** 幽靈幣"
+            ), inline=False)
         embed.set_footer(text="遊戲結束 · 幽幽子")
         return embed
 
@@ -558,39 +721,59 @@ class PVPGameView(discord.ui.View):
 
     @discord.ui.button(label="抽牌 (Hit)", style=discord.ButtonStyle.primary, emoji="🎴")
     async def hit(self, button, interaction):
+        if not await self._economy_available(interaction):
+            return
         await interaction.response.defer()
         try:
-            user_id = str(interaction.user.id)
-            if user_id == self.game.player1_id:
-                self.game.player1_cards.append(self.game.draw_card())
-            else:
-                self.game.player2_cards.append(self.game.draw_card())
-            if await self.check_game_over(interaction):
-                return
-            self.update_turn()
-            notification = self.get_next_player_notification()
-            await interaction.edit_original_response(content=notification, embed=self._create_game_embed(), view=self)
+            async with self._action_lock:
+                if self.game.game_over:
+                    await interaction.followup.send("這局已經結束了哦～", ephemeral=True)
+                    return
+                user_id = str(interaction.user.id)
+                if user_id == self.game.player1_id:
+                    self.game.player1_cards.append(self.game.draw_card())
+                else:
+                    self.game.player2_cards.append(self.game.draw_card())
+                if await self.check_game_over(interaction):
+                    return
+                self.update_turn()
+                notification = self.get_next_player_notification()
+                await interaction.edit_original_response(content=notification, embed=self._create_game_embed(), view=self)
         except Exception as e:
             logger.error(f"Hit 失敗: {e}", exc_info=True)
 
     @discord.ui.button(label="停牌 (Stand)", style=discord.ButtonStyle.danger, emoji="✋")
     async def stand(self, button, interaction):
+        if not await self._economy_available(interaction):
+            return
         await interaction.response.defer()
         try:
-            user_id = str(interaction.user.id)
-            if user_id == self.game.player1_id:
-                self.game.player1_stand = True
-            else:
-                self.game.player2_stand = True
-            if await self.check_game_over(interaction):
-                return
-            self.update_turn()
-            notification = self.get_next_player_notification()
-            await interaction.edit_original_response(content=notification, embed=self._create_game_embed(), view=self)
+            async with self._action_lock:
+                if self.game.game_over:
+                    await interaction.followup.send("這局已經結束了哦～", ephemeral=True)
+                    return
+                user_id = str(interaction.user.id)
+                if user_id == self.game.player1_id:
+                    if self.game.player1_stand:
+                        return
+                    self.game.player1_stand = True
+                else:
+                    if self.game.player2_stand:
+                        return
+                    self.game.player2_stand = True
+                if await self.check_game_over(interaction):
+                    return
+                self.update_turn()
+                notification = self.get_next_player_notification()
+                await interaction.edit_original_response(content=notification, embed=self._create_game_embed(), view=self)
         except Exception as e:
             logger.error(f"Stand 失敗: {e}", exc_info=True)
 
     async def on_timeout(self):
+        async with self._action_lock:
+            await self._on_timeout_locked()
+
+    async def _on_timeout_locked(self):
         if self.game.game_over:
             return
         winner_id = self.game.player2_id if self.current_turn == self.game.player1_id else self.game.player1_id

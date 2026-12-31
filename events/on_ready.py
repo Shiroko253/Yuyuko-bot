@@ -43,6 +43,15 @@ class SakuraAwakening(commands.Cog):
         
         self.ready_fired = True
 
+        # 重啟後，單人 21 點若仍是進行中，計時器已遺失，退還實際賭注並結束該局
+        try:
+            from utils.blackjack_recovery import refund_ongoing_solo_games
+            refunded = await refund_ongoing_solo_games(self.bot.data_manager)
+            if refunded:
+                logger.info(f"已退還 {refunded} 局未完成的單人 21 點賭注")
+        except Exception as e:
+            logger.exception(f"退還未完成的單人 21 點賭注失敗：{e}")
+
         try:
             logger.info(f"幽幽子已現身：{self.bot.user} (ID: {self.bot.user.id})")
 
