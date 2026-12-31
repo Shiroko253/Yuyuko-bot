@@ -107,8 +107,18 @@ class QuizButton(discord.ui.Button):
                 "⏳ 這題已經解開啦，幽靈不會重複問哦！", ephemeral=True
             )
 
+        dm_check = getattr(self.quiz_view.ctx.bot, "data_manager", None)
+        if dm_check is not None:
+            if not await dm_check.check_economy_enabled(interaction, "quiz"):
+                return
+            if not await dm_check.check_backup_status(interaction, "quiz"):
+                return
+
         self.quiz_view.answered = True
         self.quiz_view.stop()
+
+        # 先 defer，避免 save_all_async 耗時導致互動逾時 (10062)
+        await interaction.response.defer()
 
         for child in self.quiz_view.children:
             child.disabled = True
@@ -182,7 +192,7 @@ class QuizButton(discord.ui.Button):
 
         # [Debug 修復] 加上 NotFound 保護
         try:
-            await interaction.response.edit_message(embed=embed, view=self.quiz_view)
+            await interaction.edit_original_response(embed=embed, view=self.quiz_view)
         except discord.NotFound:
             logger.warning("⚠️ 問答結果發送前，訊息已被刪除。")
 

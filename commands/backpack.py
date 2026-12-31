@@ -201,6 +201,9 @@ class Backpack(commands.Cog):
                     if not await self.bot.data_manager.check_backup_status(use_inter, "backpack 使用"):
                         return
 
+                    # 先 defer，避免 save_all_async 耗時導致互動逾時 (10062)
+                    await use_inter.response.defer()
+
                     removed = False
                     async with data_manager.balance_lock:
                         backpack_list = user_data.setdefault("backpack", [])
@@ -209,15 +212,16 @@ class Backpack(commands.Cog):
                                 backpack_list.pop(i)
                                 removed = True
                                 break
-                        if not removed:
-                            await use_inter.response.send_message("背包裡已經沒有這個物品了～", ephemeral=True)
-                            return
+                        if removed:
+                            old_stamina = user_data.get("stamina", 20)
+                            max_stamina = user_data.get("max_stamina", 20)
+                            new_stamina = min(max_stamina, old_stamina + stamina_value)
+                            user_data["stamina"] = new_stamina
+                            actual_recovered = new_stamina - old_stamina
 
-                        old_stamina = user_data.get("stamina", 20)
-                        max_stamina = user_data.get("max_stamina", 20)
-                        new_stamina = min(max_stamina, old_stamina + stamina_value)
-                        user_data["stamina"] = new_stamina
-                        actual_recovered = new_stamina - old_stamina
+                    if not removed:
+                        await use_inter.followup.send("背包裡已經沒有這個物品了～", ephemeral=True)
+                        return
 
                     await data_manager.save_all_async()
 
@@ -230,7 +234,7 @@ class Backpack(commands.Cog):
                         ),
                         color=discord.Color.green()
                     )
-                    await use_inter.response.edit_message(embed=result_embed, view=None)
+                    await use_inter.edit_original_response(embed=result_embed, view=None)
                     logger.info(f"{ctx.author} 使用了 {selected_item_name}, 體力: {old_stamina}/{max_stamina} -> {new_stamina}/{max_stamina}")
 
                 async def donate_callback(donate_inter: discord.Interaction):
@@ -251,6 +255,9 @@ class Backpack(commands.Cog):
                         await donate_inter.response.edit_message(embed=reject_embed, view=None)
                         return
 
+                    # 先 defer，避免 save_all_async 耗時導致互動逾時 (10062)
+                    await donate_inter.response.defer()
+
                     removed = False
                     async with data_manager.balance_lock:
                         backpack_list = user_data.setdefault("backpack", [])
@@ -260,7 +267,7 @@ class Backpack(commands.Cog):
                                 removed = True
                                 break
                     if not removed:
-                        await donate_inter.response.send_message("背包裡已經沒有這個物品了～", ephemeral=True)
+                        await donate_inter.followup.send("背包裡已經沒有這個物品了～", ephemeral=True)
                         return
 
                     await data_manager.save_all_async()
@@ -270,7 +277,7 @@ class Backpack(commands.Cog):
                         description=f"你把 **{selected_item_name}** 送給了幽幽子！\n\n她開心地說：「謝謝你哦～❤」",
                         color=discord.Color.from_rgb(255, 105, 180)
                     )
-                    await donate_inter.response.edit_message(embed=success_embed, view=None)
+                    await donate_inter.edit_original_response(embed=success_embed, view=None)
                     logger.info(f"{ctx.author} 捐贈了 {selected_item_name} 給幽幽子")
 
                 async def cancel_callback(cancel_inter: discord.Interaction):
