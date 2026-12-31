@@ -374,17 +374,16 @@ def fetch_tracks_metadata(track_ids: list[str], playlist_id: Optional[str] = Non
 
 
 def metadata_unplayable(meta: dict) -> bool:
-    """True when a track is blocked, preview-only, or only has encrypted streams."""
+    """True when a track is blocked, preview-only, or has no playable stream."""
     policy = str(meta.get("policy") or "").upper()
-    if policy and policy != "ALLOW":
+    if policy in ("BLOCK", "SNIP"):
         return True
     transcodings = [t for t in ((meta.get("media") or {}).get("transcodings") or []) if isinstance(t, dict)]
-    if not transcodings:
-        return False
-    if all(t.get("snipped") for t in transcodings):
-        return True
-    protocols = [str((t.get("format") or {}).get("protocol") or "").lower() for t in transcodings]
-    if all("encrypted-hls" in p for p in protocols):
+    if not any(
+        (not t.get("snipped"))
+        and "encrypted-hls" not in str((t.get("format") or {}).get("protocol") or "").lower()
+        for t in transcodings
+    ):
         return True
     return False
 
@@ -422,39 +421,73 @@ def _playlist_result(info: dict) -> ResolveResult:
             continue
         candidates.append((entry, lazy))
 
-    metadata: dict[str, dict] = {}
-    ids = [_entry_track_id(entry) for entry, _ in candidates]
-    if any(ids):
-        try:
-            metadata = fetch_tracks_metadata([tid for tid in ids if tid], info.get("id"))
-        except Exception as exc:
-            logger.warning("批次取得歌單曲目資料失敗，改用逐首解析: %s", exc)
-            metadata = {}
-
-    for (entry, lazy), track_id in zip(candidates, ids):
-        meta = metadata.get(track_id) if (metadata and track_id) else None
-        if meta is not None:
-            if metadata_unplayable(meta):
-                result.skipped += 1
-                continue
-            lazy = _track_from_metadata(meta, lazy)
+    for start in range(0, len(candidates), METADATA_BATCH_SIZE):
+        batch = candidates[start:start + METADATA_BATCH_SIZE]
+        ids = [_entry_track_id(entry) for entry, _ in batch]
+        metadata: dict[str, dict] = {}
+        if any(ids):
+            try:
+                metadata = fetch_tracks_metadata([tid for tid in ids if tid], info.get("id")) or {}
+            except Exception as exc:
+                # Only this batch falls back to lazy per-track resolving.
+                logger.warning("批次取得歌單曲目資料失敗，這一批改用逐首解析: %s", exc)
+                metadata = {}
+        for index, ((entry, lazy), track_id) in enumerate(zip(batch, ids)):
+            meta = metadata.get(track_id) if (metadata and track_id) else None
+            if meta is not None:
+                if metadata_unplayable(meta):
+                    result.skipped += 1
+                    continue
+                lazy = _track_from_metadata(meta, lazy)
+            result.tracks.append(lazy)
+            if len(result.tracks) >= MAX_QUEUE_SIZE:
+                result.truncated += len(candidates) - (start + index + 1)
+                break
         if len(result.tracks) >= MAX_QUEUE_SIZE:
-            result.truncated += 1
-            continue
-        result.tracks.append(lazy)
+            break
+
     if not result.tracks:
         raise MusicResolveError("這個 SoundCloud 歌單裡沒有可以播放的歌～")
     return result
+
+
+class UnsafeRedirectError(Exception):
+    """A short link redirected outside SoundCloud or too many times."""
 
 
 def resolve_short_link(url: str) -> Optional[str]:
     """Follow an on.soundcloud.com redirect and return the target SoundCloud URL."""
     import urllib.request
 
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+    class SoundCloudRedirectHandler(urllib.request.HTTPRedirectHandler):
+        max_redirections = 5
+
+        def __init__(self):
+            super().__init__()
+            self.hops = 0
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            self.hops += 1
+            if self.hops > 5 or not is_soundcloud_url(newurl):
+                raise UnsafeRedirectError(f"拒絕不安全的轉址: {newurl}")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    def follow(method: str) -> Optional[str]:
+        opener = urllib.request.build_opener(SoundCloudRedirectHandler())
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method=method)
+        with opener.open(request, timeout=SHORT_LINK_TIMEOUT) as response:
+            return response.geturl()
+
+    target = None
+    if not is_soundcloud_url(url):
+        return None
     try:
-        with urllib.request.urlopen(request, timeout=SHORT_LINK_TIMEOUT) as response:
-            target = response.geturl()
+        try:
+            target = follow("HEAD")
+        except UnsafeRedirectError:
+            raise
+        except Exception:
+            target = follow("GET")
     except Exception as exc:
         logger.info("短連結轉址失敗 %s: %s", url, exc)
         return None
@@ -665,7 +698,7 @@ class Music(commands.Cog):
 
     def _cancel_idle(self, guild_id: int) -> None:
         task = self.idle_tasks.pop(guild_id, None)
-        if task and not task.done():
+        if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
 
     def _schedule_idle(self, guild_id: int) -> None:
@@ -928,9 +961,11 @@ class Music(commands.Cog):
                 state = self._state(guild_id)
                 if voice is None or not voice.is_connected():
                     state.clear()
+                    state.announce_start = True
                     _set("disconnected")
                     return None
                 if voice.is_playing() or voice.is_paused() or state.starting:
+                    state.announce_start = True
                     _set("busy")
                     return None
                 track = state.pop_next()
@@ -961,6 +996,7 @@ class Music(commands.Cog):
             if failure is not None:
                 async with self._lock(guild_id):
                     if self.generations.get(guild_id) != generation:
+                        self._state(guild_id).announce_start = True
                         _set("interrupted")
                         return None
                     state = self._state(guild_id)
@@ -975,12 +1011,14 @@ class Music(commands.Cog):
                 state = self._state(guild_id)
                 if self.generations.get(guild_id) != generation:
                     # /skip, /stop, /leave or a kick took over; leave their state alone.
+                    state.announce_start = True
                     _set("interrupted")
                     return None
                 guild = self.bot.get_guild(guild_id)
                 voice = guild.voice_client if guild else None
                 if voice is None or not voice.is_connected() or state.current is not track:
                     state.starting = False
+                    state.announce_start = True
                     _set("interrupted")
                     return None
                 try:
@@ -991,6 +1029,8 @@ class Music(commands.Cog):
                     )
                     state.starting = False
                     state.paused_at = None
+                    announce = state.announce_start
+                    state.announce_start = True
                 except Exception as e:
                     logger.error("開始播放失敗: %s", e, exc_info=True)
                     state.starting = False
@@ -1000,8 +1040,6 @@ class Music(commands.Cog):
                 skipped.append(f"《{escape_text(track.title)}》播放時出了點狀況，")
                 continue
 
-            announce = state.announce_start
-            state.announce_start = True
             if skipped:
                 await self._announce(guild_id, self._skipped_message(skipped))
             if announce:
@@ -1021,7 +1059,11 @@ class Music(commands.Cog):
             item = skipped[0]
             if not item.endswith("，"):
                 item += " "
-            return f"🌸 {item}先跳到下一首～"
+            message = f"🌸 {item}先跳到下一首～"
+            if len(message) > SKIPPED_MESSAGE_LIMIT:
+                suffix = "… 先跳到下一首～"
+                message = message[:SKIPPED_MESSAGE_LIMIT - len(suffix)] + suffix
+            return message
         header = f"🌸 有 {len(skipped)} 首唱不出來，先跳過囉～"
         lines: list[str] = []
         used = len(header)
@@ -1239,8 +1281,10 @@ class Music(commands.Cog):
             state = self._state(guild_id)
             status = outcome.get("status")
             if status == "interrupted":
-                # /skip, /stop or /leave took over and already replied.
+                # /skip, /stop or /leave took over; still finish the deferred reply.
+                await ctx.followup.send("🌸 已取消播放這首～")
                 return
+
             if state.current is first or first in state.items or status == "busy":
                 await ctx.followup.send(
                     f"🌸 找到 {link_title(first)}（{escape_text(first.uploader)}）了，已經排進歌單～{note_text}"

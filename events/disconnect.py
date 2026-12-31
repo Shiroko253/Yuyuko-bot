@@ -68,6 +68,7 @@ class SakuraDrift(commands.Cog):
         self._save_lock = asyncio.Lock()
 
         self.bg_task: Optional[asyncio.Task] = None
+        self._unloaded = False
         self.alert_sent = False
         self.session: Optional[aiohttp.ClientSession] = None
 
@@ -272,6 +273,8 @@ class SakuraDrift(commands.Cog):
 
     def _ensure_heartbeat(self) -> None:
         """啟動心跳守望任務；已經在跑就不再重複啟動"""
+        if self._unloaded:
+            return
         if self.bg_task is None or self.bg_task.done():
             self.bg_task = asyncio.create_task(self._heartbeat_watch())
             logger.info("幽幽子的心跳守望任務已啟動")
@@ -291,6 +294,7 @@ class SakuraDrift(commands.Cog):
 
     def cog_unload(self) -> None:
         """Pycord 的 cog_unload 必須是同步函式，不能是 coroutine。"""
+        self._unloaded = True
         if self.bg_task and not self.bg_task.done():
             self.bg_task.cancel()
         schedule_close_session(self.session, getattr(self.bot, "loop", None))
