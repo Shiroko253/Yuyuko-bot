@@ -241,7 +241,10 @@ class Work(commands.Cog):
                 return
 
             # [Debug 修復] 鎖釋放後，統一呼叫 save_all_async 保存所有數據
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("工作獎勵保存失敗 guild=%s user=%s", guild_id, user_id)
+                await ctx.followup.send("⚠️ 資料保存失敗，這次工作獎勵可能無法保留，請通知管理員～", ephemeral=True)
+                return
             
             logger.info(
                 f"💼 用戶 {user_id} 工作獲得 {reward} 幽靈幣，消耗 {stamina_cost} 體力"

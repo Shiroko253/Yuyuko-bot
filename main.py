@@ -288,6 +288,9 @@ class SakuraDataManager:
             logger.warning(f"無法送出攔截訊息：{e}")
 
     async def check_backup_status(self, interaction, command_name: str) -> bool:
+        if self.economy_data_corrupted():
+            await self._safe_reply(interaction, self.DATA_INTEGRITY_MESSAGE)
+            return False
         if self.is_backing_up:
             await self._safe_reply(
                 interaction,
@@ -298,6 +301,9 @@ class SakuraDataManager:
 
     async def check_economy_enabled(self, ctx_or_interaction, command_name: str) -> bool:
         """檢查該伺服器是否啟用經濟系統。關閉則攔截並回覆。"""
+        if self.economy_data_corrupted():
+            await self._safe_reply(ctx_or_interaction, self.DATA_INTEGRITY_MESSAGE)
+            return False
         guild = getattr(ctx_or_interaction, "guild", None)
         if guild is None:
             await self._safe_reply(ctx_or_interaction, "🌸 幽靈幣系統只能在伺服器裡使用哦～")
@@ -343,8 +349,11 @@ class SakuraDataManager:
             except Exception as e:
                 logger.error(f"無法創建 YAML 檔案 {file_path}：{e}")
 
-    # 載入時發現內容損壞的 JSON 檔案（絕對路徑）。這些檔案在修復前不會被覆寫。
+    # 載入時發現內容損壞的資料檔案（絕對路徑）。這些檔案在修復前不會被覆寫。
     _protected_json_files = set()
+    # 受保護檔案 -> 保留的 .corrupt 副本路徑（若有）
+    _protected_corrupt_copies = {}
+    DATA_INTEGRITY_MESSAGE = "經濟系統資料異常，已暫停使用，請通知管理員～"
 
     @classmethod
     def _protect_corrupt_json(cls, file_path: str) -> None:
@@ -353,6 +362,7 @@ class SakuraDataManager:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             backup_path = f"{file_path}.corrupt.{stamp}"
             shutil.copy2(file_path, backup_path)
+            cls._protected_corrupt_copies[abs_path] = backup_path
             logger.error(f"JSON 檔案 {file_path} 內容損壞，已保留副本：{backup_path}；修復前不會覆寫原檔")
         except Exception as copy_error:
             logger.error(f"JSON 檔案 {file_path} 內容損壞，且無法建立副本：{copy_error}；修復前不會覆寫原檔")
@@ -379,6 +389,26 @@ class SakuraDataManager:
             return default
 
     @classmethod
+    def economy_data_corrupted(cls) -> bool:
+        """是否有載入時損壞、目前受保護的資料檔案。"""
+        return bool(cls._protected_json_files)
+
+    @classmethod
+    def protected_files_report(cls) -> str:
+        lines = []
+        for path in sorted(cls._protected_json_files):
+            copy_path = cls._protected_corrupt_copies.get(path)
+            lines.append(f"• {path}" + (f"（副本：{copy_path}）" if copy_path else "（未能建立副本）"))
+        return "\n".join(lines)
+
+    async def check_data_integrity(self, interaction) -> bool:
+        """資料檔損壞時暫停經濟操作並回覆。回傳 True 表示可以繼續。"""
+        if not self.economy_data_corrupted():
+            return True
+        await self._safe_reply(interaction, self.DATA_INTEGRITY_MESSAGE)
+        return False
+
+    @classmethod
     def _save_json(cls, file_path: str, data: dict) -> bool:
         if os.path.abspath(file_path) in cls._protected_json_files:
             logger.error(f"略過保存 {file_path}：此檔案載入時內容損壞，為避免覆蓋原始資料而不寫入")
@@ -403,19 +433,29 @@ class SakuraDataManager:
                 pass
             return False
 
-    @staticmethod
-    def _load_yaml(file_path: str, default: dict = None) -> dict:
+    @classmethod
+    def _load_yaml(cls, file_path: str, default: dict = None) -> dict:
         if default is None:
             default = {}
+        if not os.path.exists(file_path):
+            return default
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 return yaml.safe_load(f) or default
+        except (yaml.YAMLError, UnicodeDecodeError) as e:
+            logger.error(f"無法載入 YAML 檔案 {file_path}：{e}")
+            cls._protect_corrupt_json(file_path)
+            return default
         except Exception as e:
             logger.error(f"無法載入 YAML 檔案 {file_path}：{e}")
+            cls._protected_json_files.add(os.path.abspath(file_path))
             return default
 
-    @staticmethod
-    def _save_yaml(file_path: str, data: dict):
+    @classmethod
+    def _save_yaml(cls, file_path: str, data: dict) -> bool:
+        if os.path.abspath(file_path) in cls._protected_json_files:
+            logger.error(f"略過保存 {file_path}：此檔案載入時內容損壞，為避免覆蓋原始資料而不寫入")
+            return False
         tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             directory = os.path.dirname(file_path)
@@ -426,6 +466,7 @@ class SakuraDataManager:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, file_path)
+            return True
         except Exception as e:
             logger.error(f"無法保存 YAML 檔案 {file_path}：{e}")
             try:
@@ -433,6 +474,7 @@ class SakuraDataManager:
                     os.remove(tmp_path)
             except OSError:
                 pass
+            return False
 
     def _init_db(self):
         self.db_path = os.path.join(self.config_dir, "sakura_bot.db")
@@ -472,7 +514,7 @@ class SakuraDataManager:
             results.append(self._save_json(f"{self.bot_state_dir}/bot_status.json", snapshot["bot_status"]))
             results.append(self._save_json(f"{self.config_dir}/dm_messages.json", snapshot["dm_messages"]))
             results.append(self._save_json(f"{self.player_data_dir}/fishingbackpack.json", snapshot["fishingbackpack"]))
-            self._save_yaml(f"{self.player_data_dir}/user_config.yml", snapshot["user_config"])
+            results.append(self._save_yaml(f"{self.player_data_dir}/user_config.yml", snapshot["user_config"]))
             results.append(self._save_json(f"{self.data_dir}/guild_config.json", snapshot["guild_config"]))
             results.append(self._save_json(
                 f"{self.data_dir}/notify_cache.json",
@@ -501,7 +543,7 @@ class SakuraDataManager:
         if ok:
             logger.info("數據已安全保存")
         else:
-            logger.error("數據保存未完全成功，請檢查上方的錯誤紀錄")
+            logger.critical("數據保存未完全成功，請檢查上方的錯誤紀錄")
         return ok
 
     async def save_all_async(self) -> bool:
@@ -512,7 +554,7 @@ class SakuraDataManager:
         if ok:
             logger.info("數據已安全保存")
         else:
-            logger.error("數據保存未完全成功，請檢查上方的錯誤紀錄")
+            logger.critical("數據保存未完全成功，請檢查上方的錯誤紀錄")
         return ok
 
 

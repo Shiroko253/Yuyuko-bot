@@ -69,7 +69,6 @@ class FishingButtons(discord.ui.View):
         # [修復] 獲取 commands_error_logger
         commands_error_logger = logging.getLogger("SakuraBot.CommandsError")
         
-        self._saved = False
         try:
             for item in self.children: item.disabled = True
             button.label = "幽幽子撒櫻花漁網中..."
@@ -140,6 +139,9 @@ class FishingButtons(discord.ui.View):
         # [修復] 獲取 commands_error_logger
         commands_error_logger = logging.getLogger("SakuraBot.CommandsError")
         
+        if getattr(type(self.data_manager), "economy_data_corrupted", lambda: False)():
+            await interaction.response.send_message("經濟系統資料異常，已暫停使用，請通知管理員～", ephemeral=True)
+            return
         if self.data_manager.is_backing_up:
             await interaction.response.send_message("⚠️ 幽幽子正在備份，請稍候～", ephemeral=True)
             return
@@ -195,16 +197,28 @@ class FishingButtons(discord.ui.View):
                     button.style = discord.ButtonStyle.blurple
                     await interaction.edit_original_response(view=self)
                 
-                error_embed = discord.Embed(
-                    title="❌ 保存漁獲失敗",
-                    description=(
-                        "哎呀～櫻花湖的記憶有點模糊了...\n"
-                        "你的漁獲**沒有被保存**，請重新點擊保存按鈕再試一次。\n\n"
-                        "*如果反覆失敗，請使用 `/feedback` 回報*"
-                    ),
-                    color=discord.Color.red()
-                )
-                error_embed.set_footer(text="請重試 · 幽幽子")
+                if written:
+                    error_embed = discord.Embed(
+                        title="⚠️ 已保存，但畫面更新失敗",
+                        description=(
+                            "你的漁獲**已經保存**到背包了，只是畫面沒能更新。\n"
+                            "請不要重複點擊保存按鈕，可以用 `/fish_back` 確認背包。\n\n"
+                            "*如果背包裡沒有這條魚，請使用 `/feedback` 回報*"
+                        ),
+                        color=discord.Color.orange()
+                    )
+                    error_embed.set_footer(text="漁獲已保存 · 幽幽子")
+                else:
+                    error_embed = discord.Embed(
+                        title="❌ 保存漁獲失敗",
+                        description=(
+                            "哎呀～櫻花湖的記憶有點模糊了...\n"
+                            "你的漁獲**沒有被保存**，請重新點擊保存按鈕再試一次。\n\n"
+                            "*如果反覆失敗，請使用 `/feedback` 回報*"
+                        ),
+                        color=discord.Color.red()
+                    )
+                    error_embed.set_footer(text="請重試 · 幽幽子")
                 await interaction.followup.send(embed=error_embed, ephemeral=True)
             except Exception as e2:
                 # [修復] 記錄錯誤

@@ -114,7 +114,8 @@ class BlackjackButtons(discord.ui.View):
                     self.data_manager.blackjack_data[self.guild_id][self.user_id]["game_status"] = "ended"
             self.stop()
             if refund_amount is not None:
-                await self.data_manager.save_all_async()
+                if await self.data_manager.save_all_async() is False:
+                    logger.critical("21 點結算保存失敗")
                 if self.message:
                     await self.message.edit(embed=discord.Embed(
                         title="🌸 遊戲超時，幽幽子靈魂小憩～",
@@ -149,7 +150,12 @@ class BlackjackButtons(discord.ui.View):
             self.data_manager.balance[self.guild_id][self.user_id] += reward
             gd["game_status"] = "ended"
         self._finish_view()
-        await self.data_manager.save_all_async()
+        if await self.data_manager.save_all_async() is False:
+            logger.critical("21 點結算保存失敗")
+            try:
+                await interaction.followup.send("⚠️ 資料保存失敗，這局結果可能無法保留，請通知管理員～", ephemeral=True)
+            except Exception:
+                pass
 
         await self._send_blackjack_win(interaction, player_cards, reward, is_gambler)
         return True
@@ -205,7 +211,12 @@ class BlackjackButtons(discord.ui.View):
 
             if outcome == "bust":
                 self._finish_view()
-                await self.data_manager.save_all_async()
+                if await self.data_manager.save_all_async() is False:
+                    logger.critical("21 點結算保存失敗")
+                    try:
+                        await interaction.followup.send("⚠️ 資料保存失敗，這局結果可能無法保留，請通知管理員～", ephemeral=True)
+                    except Exception:
+                        pass
                 await interaction.edit_original_response(embed=discord.Embed(
                     title="🌸 哎呀，靈魂爆掉了！🌸",
                     description=f"**你的手牌:** {' '.join(pc)}\n**點數總計:** {pt}\n\n你失去了 **{actual_bet:.2f}** 幽靈幣...",
@@ -215,7 +226,12 @@ class BlackjackButtons(discord.ui.View):
 
             if outcome == "blackjack":
                 self._finish_view()
-                await self.data_manager.save_all_async()
+                if await self.data_manager.save_all_async() is False:
+                    logger.critical("21 點結算保存失敗")
+                    try:
+                        await interaction.followup.send("⚠️ 資料保存失敗，這局結果可能無法保留，請通知管理員～", ephemeral=True)
+                    except Exception:
+                        pass
                 await self._send_blackjack_win(interaction, pc, reward, is_gambler)
                 return
 
@@ -256,7 +272,12 @@ class BlackjackButtons(discord.ui.View):
                 return
 
             self._finish_view()
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("21 點結算保存失敗")
+                try:
+                    await interaction.followup.send("⚠️ 資料保存失敗，這局結果可能無法保留，請通知管理員～", ephemeral=True)
+                except Exception:
+                    pass
 
             titles = {"win":"🌸 靈魂之舞勝利！🌸","tie":"🌸 靈魂平手～🌸","lose":"🌸 冥界勝利～🌸"}
             colors = {"win":discord.Color.gold(),"tie":discord.Color.from_rgb(255,182,193),"lose":discord.Color.red()}
@@ -340,7 +361,12 @@ class BlackjackButtons(discord.ui.View):
                 return
 
             self._finish_view()
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("21 點結算保存失敗")
+                try:
+                    await interaction.followup.send("⚠️ 資料保存失敗，這局結果可能無法保留，請通知管理員～", ephemeral=True)
+                except Exception:
+                    pass
 
             if player_total > 21:
                 await interaction.edit_original_response(embed=discord.Embed(
@@ -462,7 +488,12 @@ class Blackjack(commands.Cog):
 
             # 先 defer 避免 save_all_async() 耗時導致 Discord 3 秒互動逾時 (10062)
             await ctx.defer()
-            await dm.save_all_async()
+            if await dm.save_all_async() is False:
+                logger.critical("21 點結算保存失敗")
+                try:
+                    await ctx.followup.send("⚠️ 資料保存失敗，這局結果可能無法保留，請通知管理員～", ephemeral=True)
+                except Exception:
+                    pass
 
             if pt == 21:
                 passive_text = "\n✨ **被動觸發：賭徒的決定** (Blackjack x6)" if is_gambler else ""

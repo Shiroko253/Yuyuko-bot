@@ -67,7 +67,10 @@ class Pay(commands.Cog):
 
         # 先 defer，避免 save_all_async 耗時導致互動逾時 (10062)
         await ctx.defer()
-        await self.data_manager.save_all_async()
+        if await self.data_manager.save_all_async() is False:
+            logger.critical("轉帳保存失敗 guild=%s", ctx.guild.id if ctx.guild else "DM")
+            await ctx.followup.send("⚠️ 資料保存失敗，這次轉帳可能無法保留，請通知管理員～", ephemeral=True)
+            return
         embed = discord.Embed(
             title="🌸 幽靈幣轉帳成功",
             description=(

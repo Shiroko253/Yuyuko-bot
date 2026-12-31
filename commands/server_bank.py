@@ -280,7 +280,7 @@ class ServerBank(commands.Cog):
         personal_bank.setdefault(guild_id, {}).setdefault(user_id, {"balance": 0.0, "loan": None})
 
         user_balance = balance[guild_id][user_id]
-        pb_balance = personal_bank[guild_id][user_id]["balance"]
+        pb_balance = personal_bank[guild_id][user_id].get("balance", 0.0)
         vault_total = server_vault.get(guild_id, {}).get("vault", {}).get("total", 0.0)
         loan = personal_bank[guild_id][user_id].get("loan")
 
@@ -422,7 +422,10 @@ class BankButtonsView(View):
             await interaction.followup.send(repay_error, ephemeral=True)
             return
 
-        await self.cog.data_manager.save_all_async()
+        if await self.cog.data_manager.save_all_async() is False:
+            logger.critical("銀行操作保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+            await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+            return
         await self.cog.log_transaction(self.guild_id, self.user_id, amount_with_interest, "repay")
         
         credit_cog = self.cog.bot.get_cog("Credit")
@@ -460,19 +463,27 @@ class DepositModal(Modal):
             await interaction.followup.send("金額格式錯誤!", ephemeral=True)
             return
 
+        insufficient = False
         async with self.cog.data_manager.balance_lock:
             balance = self.cog.data_manager.balance
             personal_bank = self.cog.data_manager.personal_bank
             user_balance = balance.get(self.guild_id, {}).get(self.user_id, 0.0)
             
             if user_balance < amount:
-                await interaction.followup.send(f"手頭只有 {user_balance:,.2f}，餘額不足!", ephemeral=True)
-                return
+                insufficient = True
+            else:
+                balance[self.guild_id][self.user_id] -= amount
+                record = personal_bank.setdefault(self.guild_id, {}).setdefault(self.user_id, {"balance": 0.0, "loan": None})
+                record["balance"] = record.get("balance", 0.0) + amount
 
-            balance[self.guild_id][self.user_id] -= amount
-            personal_bank.setdefault(self.guild_id, {}).setdefault(self.user_id, {"balance": 0.0, "loan": None})["balance"] += amount
+        if insufficient:
+            await interaction.followup.send(f"手頭只有 {user_balance:,.2f}，餘額不足!", ephemeral=True)
+            return
 
-        await self.cog.data_manager.save_all_async()
+        if await self.cog.data_manager.save_all_async() is False:
+            logger.critical("銀行操作保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+            await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+            return
         await self.cog.log_transaction(self.guild_id, self.user_id, amount, "deposit")
         await self.view.update_main_embed(interaction)
         await interaction.followup.send(f"成功存入 **{amount:,.2f}** 幽靈幣!", ephemeral=True)
@@ -498,20 +509,27 @@ class WithdrawModal(Modal):
             await interaction.followup.send("金額格式錯誤!", ephemeral=True)
             return
 
+        insufficient = False
         async with self.cog.data_manager.balance_lock:
             balance = self.cog.data_manager.balance
             personal_bank = self.cog.data_manager.personal_bank
             bank_balance = personal_bank.get(self.guild_id, {}).get(self.user_id, {}).get("balance", 0.0)
             
             if bank_balance < amount:
-                await interaction.followup.send(f"金庫只有 {self.cog.format_number(bank_balance)}，餘額不足!", ephemeral=True)
-                return
+                insufficient = True
+            else:
+                personal_bank[self.guild_id][self.user_id]["balance"] = bank_balance - amount
+                balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
+                balance[self.guild_id][self.user_id] += amount
 
-            personal_bank[self.guild_id][self.user_id]["balance"] -= amount
-            balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
-            balance[self.guild_id][self.user_id] += amount
+        if insufficient:
+            await interaction.followup.send(f"金庫只有 {self.cog.format_number(bank_balance)}，餘額不足!", ephemeral=True)
+            return
 
-        await self.cog.data_manager.save_all_async()
+        if await self.cog.data_manager.save_all_async() is False:
+            logger.critical("銀行操作保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+            await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+            return
         await self.cog.log_transaction(self.guild_id, self.user_id, amount, "withdraw")
         await self.view.update_main_embed(interaction)
         await interaction.followup.send(f"成功取出 **{amount:,.2f}** 幽靈幣!", ephemeral=True)
@@ -604,7 +622,10 @@ class BorrowModal(Modal):
             await interaction.followup.send(borrow_error, ephemeral=True)
             return
 
-        await self.cog.data_manager.save_all_async()
+        if await self.cog.data_manager.save_all_async() is False:
+            logger.critical("銀行操作保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+            await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+            return
         await self.cog.log_transaction(self.guild_id, self.user_id, amount, "borrow")
         await self.view.update_main_embed(interaction)
 

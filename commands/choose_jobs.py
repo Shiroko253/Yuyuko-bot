@@ -76,6 +76,8 @@ class ChooseJob(commands.Cog):
                 async def callback(self_inner, interaction: discord.Interaction):
                     # [Debug 修復] 為 callback 加入 try-except，防止 Interaction 卡死
                     try:
+                        if not await self.bot.data_manager.check_backup_status(interaction, "choose_job"):
+                            return
                         if interaction.user.id != ctx.user.id:
                             await interaction.response.send_message("這不是你的冥界工作選擇喲～", ephemeral=True)
                             return

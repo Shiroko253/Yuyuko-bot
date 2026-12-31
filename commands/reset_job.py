@@ -142,6 +142,8 @@ class ConfirmResetView(discord.ui.View):
     @discord.ui.button(label="是，放下職業", style=discord.ButtonStyle.green, emoji="🌸")
     async def confirm(self, button: discord.ui.Button, interaction: discord.Interaction):
         try:
+            if not await self.parent_cog.data_manager.check_backup_status(interaction, "reset_job"):
+                return
             await interaction.response.defer(ephemeral=True)
 
             # [Debug 修復 #2] 直接操作記憶體中的 user_config

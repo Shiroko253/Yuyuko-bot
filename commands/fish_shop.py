@@ -364,6 +364,8 @@ class FishShop(commands.Cog):
         user_id_str = str(user_id)
         guild_id_str = str(guild_id)
 
+        if getattr(type(self.data_manager), "economy_data_corrupted", lambda: False)():
+            return {"success": False, "message": "經濟系統資料異常，已暫停使用，請通知管理員～"}
         if self.data_manager.is_backing_up:
             return {"success": False, "message": "幽幽子正在備份，請稍候再售出～"}
 
@@ -399,7 +401,9 @@ class FishShop(commands.Cog):
                 self.data_manager.balance[guild_id_str][user_id_str] += price
 
             # Step 3: 鎖釋放後，統一呼叫 save_all_async 保存所有數據 (包含 balance 和 fishingbackpack)
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("售出漁獲保存失敗 guild=%s user=%s", guild_id_str, user_id_str)
+                return {"success": False, "message": "⚠️ 資料保存失敗，這次售出可能無法保留，請通知管理員～"}
 
             logger.info(f"用戶 {user_id} 售出了 {fish.get('name')}，獲得 {price} 幽靈幣")
 

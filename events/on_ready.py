@@ -43,12 +43,35 @@ class SakuraAwakening(commands.Cog):
         
         self.ready_fired = True
 
+        # 資料檔損壞時，私訊通知主人一次
+        try:
+            dm = self.bot.data_manager
+            if dm.economy_data_corrupted() and not getattr(self.bot, "_data_integrity_dm_sent", False):
+                self.bot._data_integrity_dm_sent = True
+                import main as _main
+                author_id = getattr(_main, "AUTHOR_ID", 0)
+                logger.critical("經濟資料檔損壞，經濟系統已暫停：%s", dm.protected_files_report())
+                if author_id:
+                    owner = self.bot.get_user(int(author_id)) or await self.bot.fetch_user(int(author_id))
+                    if owner:
+                        await owner.send(
+                            "⚠️ **經濟系統資料異常**\n"
+                            "以下資料檔在啟動時無法讀取，已保留副本，修復前不會被覆寫，經濟系統已暫停使用：\n"
+                            + dm.protected_files_report()
+                            + "\n請用副本或備份修復原檔後重新啟動。"
+                        )
+        except Exception as e:
+            logger.error(f"通知主人資料異常失敗：{e}")
+
         # 重啟後，單人 21 點若仍是進行中，計時器已遺失，退還實際賭注並結束該局
         try:
-            from utils.blackjack_recovery import refund_ongoing_solo_games
+            from utils.blackjack_recovery import refund_ongoing_solo_games, refund_persisted_pvp_games
             refunded = await refund_ongoing_solo_games(self.bot.data_manager)
             if refunded:
                 logger.info(f"已退還 {refunded} 局未完成的單人 21 點賭注")
+            pvp_refunded = await refund_persisted_pvp_games(self.bot.data_manager)
+            if pvp_refunded:
+                logger.info(f"已退還 {pvp_refunded} 局未完成的 PVP 21 點賭注")
         except Exception as e:
             logger.exception(f"退還未完成的單人 21 點賭注失敗：{e}")
 

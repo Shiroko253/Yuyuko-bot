@@ -300,7 +300,10 @@ class ConfirmBuyView(View):
             return
 
         # 鎖外保存
-        await self.data_manager.save_all_async()
+        if await self.data_manager.save_all_async() is False:
+            logger.critical("商店購買保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+            await interaction.followup.send("⚠️ 資料保存失敗，這次購買可能無法保留，請通知管理員～", ephemeral=True)
+            return
 
         # 非同步記錄交易
         await self._record_transaction()

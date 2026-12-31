@@ -184,6 +184,8 @@ class ChallengeView(discord.ui.View):
             self.stop()
             return
             
+        from commands.server_bank import calculate_interest_rate
+        _loan_rate = calculate_interest_rate(shortage)
         loan_view = LoanConfirmView(self.cog, self, interaction, shortage)
         embed = discord.Embed(
             title="🌸 餘額不足，是否借貸？",
@@ -197,8 +199,8 @@ class ChallengeView(discord.ui.View):
             color=discord.Color.orange()
         )
         embed.add_field(name="📋 借貸條款", value=(
-            f"```yaml\n借款金額: {shortage:.2f} 幽靈幣\n利息率: 10%\n"
-            f"需還款: {shortage * 1.1:.2f} 幽靈幣\n還款期限: 5 天\n```"
+            f"```yaml\n借款金額: {shortage:.2f} 幽靈幣\n利息率: {_loan_rate * 100:.0f}%\n"
+            f"需還款: {shortage * (1 + _loan_rate):.2f} 幽靈幣\n還款期限: 5 天\n```"
         ), inline=False)
         embed.add_field(name="⚠️ 風險提示",
             value="• 借貸後無論輸贏都需償還\n• 逾期未還將利息提升至20%\n• 逾期超過7天將金額×4",
@@ -240,6 +242,9 @@ class ChallengeView(discord.ui.View):
                 game.actual_bet_p1 = challenger_actual_bet
                 game.actual_bet_p2 = opponent_actual_bet
                 pvp_manager.accept_challenge(self.challenge_key)
+                # 記錄到 economy/pvp_active_games.json，當機或被強制結束時啟動可退款
+                from utils.blackjack_recovery import record_pvp_game
+                record_pvp_game(self.cog.data_manager, game)
 
         if start_error is not None:
             if loan_rollback is not None:
@@ -272,7 +277,12 @@ class ChallengeView(discord.ui.View):
             if loan_rollback is not None:
                 await loan_rollback()
             try:
-                await self.cog.data_manager.save_all_async()
+                # 退款保存成功才清除持久化紀錄；失敗則保留，下次啟動再退
+                if await self.cog.data_manager.save_all_async() is False:
+                    logger.critical("PVP 開始失敗的退款保存失敗，保留 economy/pvp_active_games.json 供下次啟動退款")
+                else:
+                    from utils.blackjack_recovery import clear_pvp_game
+                    clear_pvp_game(self.cog.data_manager, game.game_key)
             except Exception:
                 logger.error("PVP 退款保存失敗", exc_info=True)
             try:
@@ -361,10 +371,13 @@ class LoanConfirmView(discord.ui.View):
             dm.personal_bank[guild_id][user_id]["loan"] = copy.deepcopy(snapshot["loan"])
             if snapshot["credit_changed"]:
                 dm.credit.setdefault(guild_id, {}).setdefault(user_id, {"score": 10})["score"] = snapshot["credit_score"]
+                bl = dm.server_vault[guild_id].setdefault("blacklist", [])
                 if snapshot["was_blacklisted"]:
-                    bl = dm.server_vault[guild_id].setdefault("blacklist", [])
                     if user_id not in bl:
                         bl.append(user_id)
+                elif snapshot["credit_score"] > 0 and user_id in bl:
+                    # 借貸時因扣信譽被列入黑名單，回滾後信譽恢復，移出黑名單
+                    bl.remove(user_id)
         try:
             await dm.save_all_async()
         except Exception:
@@ -513,7 +526,13 @@ class LoanConfirmView(discord.ui.View):
         await interaction.response.edit_message(embed=discord.Embed(
             title="🌸 已取消", description="你取消了借貸，挑戰已結束",
             color=discord.Color.red()), view=None)
+        pvp_manager.decline_challenge(self.challenge_view.challenge_key)
         self.stop()
+
+    async def on_timeout(self):
+        if not self.responded:
+            self.responded = True
+            pvp_manager.decline_challenge(self.challenge_view.challenge_key)
 
 
 
@@ -622,7 +641,7 @@ class PVPGameView(discord.ui.View):
                 balance[self.guild_id][self.game.player2_id] += self.game.actual_bet_p2
                 win_amount = None
 
-        await self.cog.data_manager.save_all_async()
+        _settle_saved = await self.cog.data_manager.save_all_async()
 
         embed = self._create_end_embed(reason, p1_job, p2_job, win_amount)
         if winner_id == self.game.player1_id:
@@ -642,6 +661,11 @@ class PVPGameView(discord.ui.View):
         except Exception:
             pass
         pvp_manager.end_game(self.game_key)
+        if _settle_saved is False:
+            logger.critical("PVP 結算保存失敗，保留 economy/pvp_active_games.json 供下次啟動退款")
+        else:
+            from utils.blackjack_recovery import clear_pvp_game
+            clear_pvp_game(self.cog.data_manager, self.game_key)
         self.stop()
         logger.info(f"PVP 遊戲結束: {reason}, 勝者: {winner_id}")
 
@@ -793,7 +817,7 @@ class PVPGameView(discord.ui.View):
             self.cog.data_manager.balance.setdefault(self.guild_id, {}).setdefault(winner_id, 0.0)
             self.cog.data_manager.balance[self.guild_id][winner_id] += total_pool
 
-        await self.cog.data_manager.save_all_async()
+        _timeout_saved = await self.cog.data_manager.save_all_async()
 
         embed = self._create_end_embed("timeout", p1_job, p2_job, total_pool)
         winner_member = self.player1 if winner_id == self.game.player1_id else self.player2
@@ -807,6 +831,11 @@ class PVPGameView(discord.ui.View):
         except Exception as e:
             logger.error(f"PVP timeout 更新訊息失敗: {e}")
         pvp_manager.end_game(self.game_key)
+        if _timeout_saved is False:
+            logger.critical("PVP 超時結算保存失敗，保留 economy/pvp_active_games.json 供下次啟動退款")
+        else:
+            from utils.blackjack_recovery import clear_pvp_game
+            clear_pvp_game(self.cog.data_manager, self.game_key)
         logger.info(f"PVP 遊戲超時結束, 勝者: {winner_id}")
 
 
