@@ -174,7 +174,7 @@ Join a voice channel first. `/play` can also pull Yuyuko in if she is not connec
 | :--- | :--- | :--- |
 | `/join` | Join your current voice channel | `/join` |
 | `/leave` | Stop, clear the queue, and disconnect | `/leave` |
-| `/play` | Search a song name or play a URL | `/play 歌名` |
+| `/play` | Search SoundCloud by song name or play a SoundCloud link | `/play 歌名` |
 | `/skip` | Skip the current song | `/skip` |
 | `/stop` | Stop and clear the queue, stay connected | `/stop` |
 | `/queue` | Show the upcoming songs | `/queue` |

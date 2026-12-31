@@ -172,7 +172,7 @@ python3 -m pip install -r requirements.txt
 | :--- | :--- | :--- |
 | `/join` | 進入你所在的語音頻道 | `/join` |
 | `/leave` | 停止播放、清空歌單並離開 | `/leave` |
-| `/play` | 用歌名或連結點歌 | `/play 歌名` |
+| `/play` | 用 SoundCloud 歌名或連結點歌 | `/play 歌名` |
 | `/skip` | 跳過現在這首 | `/skip` |
 | `/stop` | 停止並清空歌單，但留在頻道 | `/stop` |
 | `/queue` | 查看等等要唱的歌 | `/queue` |
