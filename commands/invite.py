@@ -37,6 +37,9 @@ class InviteCog(commands.Cog):
             read_message_history=True,
             add_reactions=True,
             use_external_emojis=True,
+            # 語音放歌
+            connect=True,
+            speak=True,
             # 管理能力
             manage_messages=True,
             manage_channels=True,
