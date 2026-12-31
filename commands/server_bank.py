@@ -53,6 +53,9 @@ class ServerBank(commands.Cog):
     @tasks.loop(hours=168)
     async def check_overdue_loans(self):
         """每週一檢查逾期借貸 (優化：批量修改記憶體，一次性保存)"""
+        if getattr(type(self.data_manager), "economy_data_corrupted", lambda: False)():
+            logger.critical("經濟資料檔損壞，略過本次逾期借貸檢查")
+            return
         try:
             personal_bank = self.data_manager.personal_bank
             current_time = datetime.now(self.tz)

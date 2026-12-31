@@ -110,6 +110,18 @@ class SakuraDataManager:
         # 1. Economy - Balance, Vault, Bank
         self._initialize_json(f"{self.economy_dir}/balance.json")
         self.balance = self._load_json(f"{self.economy_dir}/balance.json")
+        # PVP 進行中紀錄內嵌於 balance.json 的 "_pvp_active_games"，載入時抽離以免污染 guild->balance 結構
+        _embedded_pvp = self.balance.pop("_pvp_active_games", None) if isinstance(self.balance, dict) else None
+        self.pvp_active_games = _embedded_pvp if isinstance(_embedded_pvp, dict) else {}
+        self.last_save_results = {}
+        _legacy_pvp_path = os.path.join(self.economy_dir, "pvp_active_games.json")
+        if os.path.exists(_legacy_pvp_path):
+            _legacy_pvp = self._load_json(_legacy_pvp_path)
+            if isinstance(_legacy_pvp, dict):
+                for _k, _v in _legacy_pvp.items():
+                    if isinstance(_v, dict) and _k not in self.pvp_active_games:
+                        _v.setdefault("status", "active")
+                        self.pvp_active_games[_k] = _v
 
         self._initialize_json(f"{self.economy_dir}/server_vault.json")
         self.server_vault = self._load_json(f"{self.economy_dir}/server_vault.json")
@@ -503,28 +515,43 @@ class SakuraDataManager:
             logger.error(f"無法初始化資料庫：{e}")
 
     def _save_snapshot(self, snapshot: dict) -> bool:
-        results = []
+        # Invariant: active PVP records are embedded in balance.json ("_pvp_active_games")
+        # and written in the same fsync + os.replace as player balances, so disk never has
+        # an active record without the matching bet deduction, nor after payout/refund.
+        balance_payload = dict(snapshot["balance"])
+        active_pvp = {
+            k: v for k, v in (snapshot.get("pvp_active_games") or {}).items()
+            if isinstance(v, dict) and v.get("status", "active") == "active"
+        }
+        if active_pvp:
+            balance_payload["_pvp_active_games"] = active_pvp
+        else:
+            balance_payload.pop("_pvp_active_games", None)
+
+        results_map = {}
         with self._io_lock:
-            results.append(self._save_json(f"{self.economy_dir}/balance.json", snapshot["balance"]))
-            results.append(self._save_json(f"{self.economy_dir}/server_vault.json", snapshot["server_vault"]))
-            results.append(self._save_json(f"{self.economy_dir}/personal_bank.json", snapshot["personal_bank"]))
-            results.append(self._save_json(f"{self.economy_dir}/credit.json", snapshot["credit"]))
-            results.append(self._save_json(f"{self.game_state_dir}/blackjack.json", snapshot["blackjack_data"]))
-            results.append(self._save_json(f"{self.game_state_dir}/invalid_bets.json", snapshot["invalid_bet_count"]))
-            results.append(self._save_json(f"{self.bot_state_dir}/bot_status.json", snapshot["bot_status"]))
-            results.append(self._save_json(f"{self.config_dir}/dm_messages.json", snapshot["dm_messages"]))
-            results.append(self._save_json(f"{self.player_data_dir}/fishingbackpack.json", snapshot["fishingbackpack"]))
-            results.append(self._save_yaml(f"{self.player_data_dir}/user_config.yml", snapshot["user_config"]))
-            results.append(self._save_json(f"{self.data_dir}/guild_config.json", snapshot["guild_config"]))
-            results.append(self._save_json(
+            results_map["balance"] = self._save_json(f"{self.economy_dir}/balance.json", balance_payload)
+            results_map["server_vault"] = self._save_json(f"{self.economy_dir}/server_vault.json", snapshot["server_vault"])
+            results_map["personal_bank"] = self._save_json(f"{self.economy_dir}/personal_bank.json", snapshot["personal_bank"])
+            results_map["credit"] = self._save_json(f"{self.economy_dir}/credit.json", snapshot["credit"])
+            results_map["blackjack_data"] = self._save_json(f"{self.game_state_dir}/blackjack.json", snapshot["blackjack_data"])
+            results_map["invalid_bet_count"] = self._save_json(f"{self.game_state_dir}/invalid_bets.json", snapshot["invalid_bet_count"])
+            results_map["bot_status"] = self._save_json(f"{self.bot_state_dir}/bot_status.json", snapshot["bot_status"])
+            results_map["dm_messages"] = self._save_json(f"{self.config_dir}/dm_messages.json", snapshot["dm_messages"])
+            results_map["fishingbackpack"] = self._save_json(f"{self.player_data_dir}/fishingbackpack.json", snapshot["fishingbackpack"])
+            results_map["user_config"] = self._save_yaml(f"{self.player_data_dir}/user_config.yml", snapshot["user_config"])
+            results_map["guild_config"] = self._save_json(f"{self.data_dir}/guild_config.json", snapshot["guild_config"])
+            results_map["notify_cache"] = self._save_json(
                 f"{self.data_dir}/notify_cache.json",
                 snapshot["notify_cache"],
-            ))
-        return all(r is not False for r in results)
+            )
+        self.last_save_results = results_map
+        return all(r is not False for r in results_map.values())
 
     def _build_snapshot(self) -> dict:
         return {
             "balance": copy.deepcopy(self.balance),
+            "pvp_active_games": copy.deepcopy(getattr(self, "pvp_active_games", {})),
             "server_vault": copy.deepcopy(self.server_vault),
             "personal_bank": copy.deepcopy(self.personal_bank),
             "credit": copy.deepcopy(self.credit),

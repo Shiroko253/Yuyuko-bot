@@ -36,20 +36,14 @@ class SakuraAwakening(commands.Cog):
         except discord.HTTPException as e:
             logger.error(f"設置狀態失敗：{e}")
 
-        # 防止重複執行初始化邏輯（Discord 斷線重連會再次觸發 on_ready）
-        if self.ready_fired:
-            logger.info("幽幽子重新連接，無需再次初始化核心資料")
-            return
-        
-        self.ready_fired = True
-
-        # 資料檔損壞時，私訊通知主人一次
+        # 資料檔損壞時，私訊通知主人一次（若寄送失敗，下次 on_ready 可重試）
         try:
             dm = self.bot.data_manager
             if dm.economy_data_corrupted() and not getattr(self.bot, "_data_integrity_dm_sent", False):
-                self.bot._data_integrity_dm_sent = True
+                import os as _os
                 import main as _main
-                author_id = getattr(_main, "AUTHOR_ID", 0)
+                _env_aid = (_os.getenv("AUTHOR_ID") or "").strip()
+                author_id = int(_env_aid) if _env_aid.isdigit() else int(getattr(_main, "AUTHOR_ID", 0) or 0)
                 logger.critical("經濟資料檔損壞，經濟系統已暫停：%s", dm.protected_files_report())
                 if author_id:
                     owner = self.bot.get_user(int(author_id)) or await self.bot.fetch_user(int(author_id))
@@ -60,8 +54,16 @@ class SakuraAwakening(commands.Cog):
                             + dm.protected_files_report()
                             + "\n請用副本或備份修復原檔後重新啟動。"
                         )
+                        self.bot._data_integrity_dm_sent = True
         except Exception as e:
             logger.error(f"通知主人資料異常失敗：{e}")
+
+        # 防止重複執行初始化邏輯（Discord 斷線重連會再次觸發 on_ready）
+        if self.ready_fired:
+            logger.info("幽幽子重新連接，無需再次初始化核心資料")
+            return
+        
+        self.ready_fired = True
 
         # 重啟後，單人 21 點若仍是進行中，計時器已遺失，退還實際賭注並結束該局
         try:

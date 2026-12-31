@@ -134,7 +134,10 @@ class ChooseJob(commands.Cog):
                             msg = f"你已選擇 **{chosen_job}** 作為你的正職！"
                             color = discord.Color.green()
 
-                        await self.bot.data_manager.save_all_async()
+                        if await self.bot.data_manager.save_all_async() is False:
+                            logger.critical("choose_job 保存失敗 guild=%s user=%s", guild_id, user_id)
+                            await interaction.response.send_message("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                            return
 
                         embed = discord.Embed(title="🌸 靈魂簽約成功！～", description=msg, color=color)
                         embed.set_footer(text="櫻花飄落，萬物皆美好～")

@@ -168,7 +168,10 @@ class ConfirmResetView(discord.ui.View):
             user_config[self.guild_id][self.user_id]["work_cooldown"] = None
 
             # [Debug 修復 #2] 鎖釋放後，統一呼叫 save_all_async 保存
-            await self.parent_cog.data_manager.save_all_async()
+            if await self.parent_cog.data_manager.save_all_async() is False:
+                logger.critical("reset_job 保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+                await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                return
 
             success_embed = discord.Embed(
                 title="🌸 職業已隨櫻花飄散",

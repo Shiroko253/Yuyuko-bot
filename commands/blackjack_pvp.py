@@ -242,7 +242,7 @@ class ChallengeView(discord.ui.View):
                 game.actual_bet_p1 = challenger_actual_bet
                 game.actual_bet_p2 = opponent_actual_bet
                 pvp_manager.accept_challenge(self.challenge_key)
-                # 記錄到 economy/pvp_active_games.json，當機或被強制結束時啟動可退款
+                # 在同一把 balance_lock 內登記到記憶體，由 save_all_async 原子寫入 balance.json
                 from utils.blackjack_recovery import record_pvp_game
                 record_pvp_game(self.cog.data_manager, game)
 
@@ -255,7 +255,9 @@ class ChallengeView(discord.ui.View):
         game.deal_initial_cards()
 
         try:
-            await self.cog.data_manager.save_all_async()
+            start_saved = await self.cog.data_manager.save_all_async()
+            if start_saved is False:
+                raise RuntimeError("PVP 遊戲開始資料保存失敗")
             game_view = PVPGameView(self.cog, game, guild_id, self.challenger, self.opponent, getattr(game, "game_key", guild_id))
             embed = self._create_game_embed(game)
             await interaction.edit_original_response(
@@ -263,8 +265,9 @@ class ChallengeView(discord.ui.View):
                 embed=embed, view=game_view)
             game_view.message = await interaction.original_response()
         except Exception:
-            # 遊戲畫面送不出去：退還雙方實際扣除的賭注，並移除遊戲
-            logger.error("PVP 遊戲開始失敗，退還雙方賭注", exc_info=True)
+            # 保存失敗或遊戲畫面送不出去：在同一把鎖內退還賭注並清除 active 紀錄，再保存
+            logger.error("PVP 遊戲開始失敗，取消對局並退還雙方賭注", exc_info=True)
+            from utils.blackjack_recovery import clear_pvp_game
             async with self.cog.data_manager.balance_lock:
                 if deducted and not game.game_over:
                     balance = self.cog.data_manager.balance
@@ -273,20 +276,22 @@ class ChallengeView(discord.ui.View):
                     balance[guild_id][challenger_id] += challenger_actual_bet
                     balance[guild_id][opponent_id] += opponent_actual_bet
                     game.game_over = True
+                clear_pvp_game(self.cog.data_manager, game.game_key, status="refunded")
                 pvp_manager.end_game(game.game_key)
             if loan_rollback is not None:
                 await loan_rollback()
+            refund_saved = False
             try:
-                # 退款保存成功才清除持久化紀錄；失敗則保留，下次啟動再退
-                if await self.cog.data_manager.save_all_async() is False:
-                    logger.critical("PVP 開始失敗的退款保存失敗，保留 economy/pvp_active_games.json 供下次啟動退款")
-                else:
-                    from utils.blackjack_recovery import clear_pvp_game
-                    clear_pvp_game(self.cog.data_manager, game.game_key)
+                refund_saved = await self.cog.data_manager.save_all_async() is not False
+                if not refund_saved:
+                    logger.critical("PVP 開始失敗的退款保存失敗")
             except Exception:
                 logger.error("PVP 退款保存失敗", exc_info=True)
             try:
-                await interaction.followup.send("❌ 遊戲開始失敗，已退還雙方賭注。", ephemeral=True)
+                if refund_saved:
+                    await interaction.followup.send("❌ 遊戲開始失敗，已退還雙方賭注。", ephemeral=True)
+                else:
+                    await interaction.followup.send("❌ 遊戲開始失敗，且退款資料保存失敗，請通知管理員～", ephemeral=True)
             except Exception:
                 pass
             return False
@@ -640,6 +645,8 @@ class PVPGameView(discord.ui.View):
                 balance[self.guild_id][self.game.player1_id] += self.game.actual_bet_p1
                 balance[self.guild_id][self.game.player2_id] += self.game.actual_bet_p2
                 win_amount = None
+            from utils.blackjack_recovery import clear_pvp_game
+            clear_pvp_game(self.cog.data_manager, self.game_key, status="settled")
 
         _settle_saved = await self.cog.data_manager.save_all_async()
 
@@ -662,10 +669,11 @@ class PVPGameView(discord.ui.View):
             pass
         pvp_manager.end_game(self.game_key)
         if _settle_saved is False:
-            logger.critical("PVP 結算保存失敗，保留 economy/pvp_active_games.json 供下次啟動退款")
-        else:
-            from utils.blackjack_recovery import clear_pvp_game
-            clear_pvp_game(self.cog.data_manager, self.game_key)
+            logger.critical("PVP 結算保存失敗 game=%s", self.game_key)
+            try:
+                await interaction.followup.send("⚠️ 資料保存失敗，這局結果可能無法保留，請通知管理員～", ephemeral=True)
+            except Exception:
+                pass
         self.stop()
         logger.info(f"PVP 遊戲結束: {reason}, 勝者: {winner_id}")
 
@@ -816,6 +824,8 @@ class PVPGameView(discord.ui.View):
         async with self.cog.data_manager.balance_lock:
             self.cog.data_manager.balance.setdefault(self.guild_id, {}).setdefault(winner_id, 0.0)
             self.cog.data_manager.balance[self.guild_id][winner_id] += total_pool
+            from utils.blackjack_recovery import clear_pvp_game
+            clear_pvp_game(self.cog.data_manager, self.game_key, status="settled")
 
         _timeout_saved = await self.cog.data_manager.save_all_async()
 
@@ -832,10 +842,7 @@ class PVPGameView(discord.ui.View):
             logger.error(f"PVP timeout 更新訊息失敗: {e}")
         pvp_manager.end_game(self.game_key)
         if _timeout_saved is False:
-            logger.critical("PVP 超時結算保存失敗，保留 economy/pvp_active_games.json 供下次啟動退款")
-        else:
-            from utils.blackjack_recovery import clear_pvp_game
-            clear_pvp_game(self.cog.data_manager, self.game_key)
+            logger.critical("PVP 超時結算保存失敗 game=%s", self.game_key)
         logger.info(f"PVP 遊戲超時結束, 勝者: {winner_id}")
 
 

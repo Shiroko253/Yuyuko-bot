@@ -408,7 +408,10 @@ class UseOrBackpackView(View):
             await interaction.followup.send("❌ 背包裡的供品數量不足，無法食用!", ephemeral=True)
             return
 
-        await self.cog.data_manager.save_all_async()
+        if await self.cog.data_manager.save_all_async() is False:
+            logger.critical("shop 直接食用保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+            await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+            return
         embed = discord.Embed(
             title="🍡 享用美味!",
             description=(

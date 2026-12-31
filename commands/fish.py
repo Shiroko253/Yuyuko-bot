@@ -174,7 +174,10 @@ class FishingButtons(discord.ui.View):
                 fishing_data.setdefault(user_id, {}).setdefault(guild_id, {"fishes": []})["fishes"].append(fish_record)
             written = True
             
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("保存漁獲寫檔失敗 guild=%s user=%s", guild_id, user_id)
+                await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                return
 
             button.label = "✅ 已封存"
             button.style = discord.ButtonStyle.success

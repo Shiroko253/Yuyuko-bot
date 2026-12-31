@@ -121,7 +121,10 @@ class EconomyAdmin(commands.Cog):
                 data_manager.balance[guild_id][recipient_id] = float(new_balance)
 
             # [Debug 修復 #2] 使用 save_all_async 確保異步保存
-            await data_manager.save_all_async()
+            if await data_manager.save_all_async() is False:
+                logger.critical("addmoney 保存失敗 guild=%s user=%s", guild_id, recipient_id)
+                await ctx.respond("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                return
 
             embed = discord.Embed(
                 title="💰 幽靈幣悄悄增加啦",
@@ -215,7 +218,10 @@ class EconomyAdmin(commands.Cog):
                     data_manager.balance[guild_id] = {}
                 data_manager.balance[guild_id][recipient_id] = float(new_balance)
 
-            await data_manager.save_all_async()
+            if await data_manager.save_all_async() is False:
+                logger.critical("setmoney 保存失敗 guild=%s user=%s", guild_id, recipient_id)
+                await ctx.respond("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                return
 
             embed = discord.Embed(
                 title="⚙️ 幽靈幣已設置",

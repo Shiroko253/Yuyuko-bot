@@ -150,7 +150,10 @@ class QuizButton(discord.ui.Button):
                     data_manager.balance[guild_id][user_id] += final_reward
                     new_balance = data_manager.balance[guild_id][user_id]
 
-                await data_manager.save_all_async()
+                if await data_manager.save_all_async() is False:
+                    logger.critical("quiz 獎勵保存失敗 guild=%s user=%s", guild_id, user_id)
+                    await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                    return
 
                 balance_info = (
                     f"\n\n💰 **獎勵發放**\n"

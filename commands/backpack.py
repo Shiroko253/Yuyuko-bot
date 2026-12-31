@@ -223,7 +223,10 @@ class Backpack(commands.Cog):
                         await use_inter.followup.send("背包裡已經沒有這個物品了～", ephemeral=True)
                         return
 
-                    await data_manager.save_all_async()
+                    if await data_manager.save_all_async() is False:
+                        logger.critical("backpack 使用保存失敗 guild=%s user=%s", guild_id, user_id)
+                        await use_inter.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                        return
 
                     result_embed = discord.Embed(
                         title="✨ 享用成功",
@@ -270,7 +273,10 @@ class Backpack(commands.Cog):
                         await donate_inter.followup.send("背包裡已經沒有這個物品了～", ephemeral=True)
                         return
 
-                    await data_manager.save_all_async()
+                    if await data_manager.save_all_async() is False:
+                        logger.critical("backpack 捐贈保存失敗 guild=%s user=%s", guild_id, user_id)
+                        await donate_inter.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                        return
 
                     success_embed = discord.Embed(
                         title="💝 感謝你的禮物",
