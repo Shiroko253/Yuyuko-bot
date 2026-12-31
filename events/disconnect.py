@@ -342,9 +342,9 @@ class SakuraDrift(commands.Cog):
             raise
         except Exception as e:
             logger.error(f"心跳守望任務發生錯誤: {e}", exc_info=True)
-            if not self._is_shutting_down():
+            if not self._is_shutting_down() and not self._unloaded:
                 await asyncio.sleep(self.CHECK_INTERVAL)
-                if not self._is_shutting_down():
+                if not self._is_shutting_down() and not self._unloaded:
                     self.bg_task = asyncio.create_task(self._heartbeat_watch())
 
     @commands.Cog.listener()

@@ -622,7 +622,7 @@ class OnMessage(commands.Cog):
 
         # --- AI 對話處理 ---
         is_reply_to_bot = False
-        is_mentioning_bot = self.bot.user.mention in content
+        is_mentioning_bot = self.bot.user is not None and self.bot.user in message.mentions
 
         if message.reference and message.reference.message_id:
             try:
@@ -643,7 +643,10 @@ class OnMessage(commands.Cog):
 
             try:
                 response = await asyncio.to_thread(self.generate_response, content, user_id)
-                await thinking_msg.edit(content=response or RATE_LIMIT_NOTICE)
+                reply_text = response or RATE_LIMIT_NOTICE
+                if len(reply_text) > 1990:
+                    reply_text = reply_text[:1989] + "…"
+                await thinking_msg.edit(content=reply_text)
             except Exception as e:
                 logger.exception(f"生成回應時發生錯誤: {e}")
                 await thinking_msg.edit(content="幽幽子好像打了個瞌睡...再試一次吧♪")
@@ -672,13 +675,15 @@ class OnMessage(commands.Cog):
 
         # --- JOJO 時停 ---
         jojo = self.easter_eggs.get("jojo_time_stop", {})
-        if jojo.get("trigger", "").lower() in content_lower:
+        jojo_trigger = str(jojo.get("trigger", "") or "").lower()
+        if jojo_trigger and jojo_trigger in content_lower:
             await self.handle_complex_response(channel, jojo.get("responses", []))
             return
 
         # --- 普奇神父（需刪除訊息）---
         pucci = self.easter_eggs.get("pucci_heaven", {})
-        if pucci.get("trigger", "").lower() in content_lower:
+        pucci_trigger = str(pucci.get("trigger", "") or "").lower()
+        if pucci_trigger and pucci_trigger in content_lower:
             if pucci.get("delete_trigger"):
                 try:
                     await message.delete()

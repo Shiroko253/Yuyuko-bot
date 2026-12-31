@@ -113,10 +113,14 @@ async def close_bot_http_sessions(bot: Any, *, wait: float = CONNECTOR_SHUTDOWN_
         closer = getattr(cog, "close_http_session", None)
         if callable(closer):
             try:
+                session_before = getattr(cog, "session", None)
+                was_open = isinstance(session_before, aiohttp.ClientSession) and not session_before.closed
                 result = closer()
                 if asyncio.iscoroutine(result):
                     await result
-                    closed += 1
+                    # 只計算原本存在且尚未關閉的 session
+                    if was_open:
+                        closed += 1
                     continue
             except Exception as e:
                 logger.warning("Cog %s close_http_session 失敗: %s", type(cog).__name__, e)
@@ -142,6 +146,15 @@ def install_bot_close_hook(bot: Any) -> None:
 
     async def close_with_session_cleanup(*args, **kwargs):
         bot._is_shutting_down = True
+        # 關機前退還進行中的單人與 PVP 21 點實際賭注，然後保存
+        dm = getattr(bot, "data_manager", None)
+        if dm is not None:
+            try:
+                from utils.blackjack_recovery import refund_ongoing_solo_games, refund_active_pvp_games
+                await refund_ongoing_solo_games(dm)
+                await refund_active_pvp_games(dm)
+            except Exception as e:
+                logger.warning("關機退還 21 點賭注失敗: %s", e)
         await close_bot_http_sessions(bot, wait=0)
 
         # 在 original_close() 觸發 bot.run() 取消任務之前，先掃掉所有非 Pycord HTTP 的殘留 session

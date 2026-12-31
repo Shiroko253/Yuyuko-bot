@@ -65,7 +65,9 @@ class AutoBackup(commands.Cog):
             await dm.save_all_async()
             
             # 3. 將數據快照寫入 SQLite
-            await asyncio.to_thread(self._save_snapshot_to_sqlite)
+            # 在事件循環上先深拷貝快照，避免在背景執行緒 json.dumps 時字典被修改
+            snapshot = dm._build_snapshot()
+            await asyncio.to_thread(self._save_snapshot_to_sqlite, snapshot)
             
             logger.info("✅ 在線備份成功完成！數據已安全封存於 SQLite。")
             
@@ -85,26 +87,15 @@ class AutoBackup(commands.Cog):
             dm.is_backing_up = False
             logger.info("🔓 數據庫備份保護模式已解除，指令恢復正常。")
 
-    def _save_snapshot_to_sqlite(self):
+    def _save_snapshot_to_sqlite(self, snapshot=None):
         """同步方法：將所有數據打包並寫入 SQLite"""
         dm = self.bot.data_manager
         db_path = dm.db_path
 
-        snapshot = {
-            "backup_time": datetime.now(LOCAL_TIMEZONE).isoformat(),
-            "balance": dm.balance,
-            "blackjack_data": dm.blackjack_data,
-            "invalid_bet_count": dm.invalid_bet_count,
-            "bot_status": dm.bot_status,
-            "dm_messages": dm.dm_messages,
-            "fishingbackpack": dm.fishingbackpack,
-            "user_config": dm.user_config,
-            "server_vault": dm.server_vault,
-            "personal_bank": dm.personal_bank,
-            "credit": dm.credit,
-            "guild_config": dm.guild_config,
-            "notify_cache": dm.notify_cache,
-        }
+        if snapshot is None:
+            snapshot = dm._build_snapshot()
+        snapshot = dict(snapshot)
+        snapshot["backup_time"] = datetime.now(LOCAL_TIMEZONE).isoformat()
 
         json_payload = json.dumps(snapshot, ensure_ascii=False, indent=None)
 
