@@ -35,6 +35,15 @@ def credit_bar(score: int) -> str:
     return f"{bar}  **{score}/10**"
 
 
+def _clear_blacklist_if_recovered(dm, guild_id: str, user_id: str, old: int, new: int) -> None:
+    """信譽從 0 以下恢復到大於 0 時，移出黑名單（呼叫端需持有 balance_lock）。"""
+    if old <= 0 and new > 0:
+        bl = dm.server_vault.get(guild_id, {}).get("blacklist", [])
+        if user_id in bl:
+            bl.remove(user_id)
+            logger.info(f"💳 信譽恢復: {user_id} 已從黑名單移除")
+
+
 class Credit(commands.Cog):
     """💳 幽幽子的靈魂信譽系統 💳"""
 
@@ -72,6 +81,7 @@ class Credit(commands.Cog):
                 score = min(10, score + 1)
                 record["score"] = score
                 record["last_time_recovery"] = now.isoformat()
+                _clear_blacklist_if_recovered(self.data_manager, guild_id, user_id, score - 1 if score > 0 else 0, score)
                 need_save = True
                 logger.info(f"💳 時間恢復: {user_id} 信譽 +1 → {score}")
 
@@ -91,6 +101,7 @@ class Credit(commands.Cog):
             old = record.get("score", 10)
             new = min(10, old + 1)
             record["score"] = new
+            _clear_blacklist_if_recovered(self.data_manager, guild_id, user_id, old, new)
             logger.info(f"💳 還款恢復: {user_id} 信譽 {old}→{new}")
             
         await self.data_manager.save_all_async()
@@ -125,6 +136,7 @@ class Credit(commands.Cog):
             new = min(10, old + 1)
             record["score"] = new
             record["last_work_recovery"] = now.isoformat()
+            _clear_blacklist_if_recovered(self.data_manager, guild_id, user_id, old, new)
             need_save = True
             logger.info(f"💳 工作恢復: {user_id} 信譽 {old}→{new}")
 

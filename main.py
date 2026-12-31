@@ -6,6 +6,8 @@ import yaml
 import sqlite3
 import copy  # [Debug 修復 #3] 引入 copy 模組用於深拷貝
 import threading
+import shutil
+from datetime import datetime
 from time import time
 from pathlib import Path  # [Debug 修復 #1] 引入 pathlib 處理絕對路徑
 from typing import Optional  # [Debug 修復 #2] 引入 Optional 相容 Python 3.9
@@ -341,20 +343,46 @@ class SakuraDataManager:
             except Exception as e:
                 logger.error(f"無法創建 YAML 檔案 {file_path}：{e}")
 
-    @staticmethod
-    def _load_json(file_path: str, default: dict = None) -> dict:
+    # 載入時發現內容損壞的 JSON 檔案（絕對路徑）。這些檔案在修復前不會被覆寫。
+    _protected_json_files = set()
+
+    @classmethod
+    def _protect_corrupt_json(cls, file_path: str) -> None:
+        abs_path = os.path.abspath(file_path)
+        try:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_path = f"{file_path}.corrupt.{stamp}"
+            shutil.copy2(file_path, backup_path)
+            logger.error(f"JSON 檔案 {file_path} 內容損壞，已保留副本：{backup_path}；修復前不會覆寫原檔")
+        except Exception as copy_error:
+            logger.error(f"JSON 檔案 {file_path} 內容損壞，且無法建立副本：{copy_error}；修復前不會覆寫原檔")
+        cls._protected_json_files.add(abs_path)
+
+    @classmethod
+    def _load_json(cls, file_path: str, default: dict = None) -> dict:
         if default is None:
             default = {}
+        if not os.path.exists(file_path):
+            return default
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             return data if data is not None else default
-        except Exception as e:
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
             logger.error(f"無法載入 JSON 檔案 {file_path}：{e}")
+            cls._protect_corrupt_json(file_path)
+            return default
+        except Exception as e:
+            # 讀取失敗（例如權限問題）也保護原檔，避免用空資料覆寫
+            logger.error(f"無法載入 JSON 檔案 {file_path}：{e}")
+            cls._protected_json_files.add(os.path.abspath(file_path))
             return default
 
-    @staticmethod
-    def _save_json(file_path: str, data: dict):
+    @classmethod
+    def _save_json(cls, file_path: str, data: dict) -> bool:
+        if os.path.abspath(file_path) in cls._protected_json_files:
+            logger.error(f"略過保存 {file_path}：此檔案載入時內容損壞，為避免覆蓋原始資料而不寫入")
+            return False
         tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             directory = os.path.dirname(file_path)
@@ -365,6 +393,7 @@ class SakuraDataManager:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, file_path)
+            return True
         except Exception as e:
             logger.error(f"無法保存 JSON 檔案 {file_path}：{e}")
             try:
@@ -372,6 +401,7 @@ class SakuraDataManager:
                     os.remove(tmp_path)
             except OSError:
                 pass
+            return False
 
     @staticmethod
     def _load_yaml(file_path: str, default: dict = None) -> dict:
@@ -430,23 +460,25 @@ class SakuraDataManager:
         except sqlite3.Error as e:
             logger.error(f"無法初始化資料庫：{e}")
 
-    def _save_snapshot(self, snapshot: dict):
+    def _save_snapshot(self, snapshot: dict) -> bool:
+        results = []
         with self._io_lock:
-            self._save_json(f"{self.economy_dir}/balance.json", snapshot["balance"])
-            self._save_json(f"{self.economy_dir}/server_vault.json", snapshot["server_vault"])
-            self._save_json(f"{self.economy_dir}/personal_bank.json", snapshot["personal_bank"])
-            self._save_json(f"{self.economy_dir}/credit.json", snapshot["credit"])
-            self._save_json(f"{self.game_state_dir}/blackjack.json", snapshot["blackjack_data"])
-            self._save_json(f"{self.game_state_dir}/invalid_bets.json", snapshot["invalid_bet_count"])
-            self._save_json(f"{self.bot_state_dir}/bot_status.json", snapshot["bot_status"])
-            self._save_json(f"{self.config_dir}/dm_messages.json", snapshot["dm_messages"])
-            self._save_json(f"{self.player_data_dir}/fishingbackpack.json", snapshot["fishingbackpack"])
+            results.append(self._save_json(f"{self.economy_dir}/balance.json", snapshot["balance"]))
+            results.append(self._save_json(f"{self.economy_dir}/server_vault.json", snapshot["server_vault"]))
+            results.append(self._save_json(f"{self.economy_dir}/personal_bank.json", snapshot["personal_bank"]))
+            results.append(self._save_json(f"{self.economy_dir}/credit.json", snapshot["credit"]))
+            results.append(self._save_json(f"{self.game_state_dir}/blackjack.json", snapshot["blackjack_data"]))
+            results.append(self._save_json(f"{self.game_state_dir}/invalid_bets.json", snapshot["invalid_bet_count"]))
+            results.append(self._save_json(f"{self.bot_state_dir}/bot_status.json", snapshot["bot_status"]))
+            results.append(self._save_json(f"{self.config_dir}/dm_messages.json", snapshot["dm_messages"]))
+            results.append(self._save_json(f"{self.player_data_dir}/fishingbackpack.json", snapshot["fishingbackpack"]))
             self._save_yaml(f"{self.player_data_dir}/user_config.yml", snapshot["user_config"])
-            self._save_json(f"{self.data_dir}/guild_config.json", snapshot["guild_config"])
-            self._save_json(
+            results.append(self._save_json(f"{self.data_dir}/guild_config.json", snapshot["guild_config"]))
+            results.append(self._save_json(
                 f"{self.data_dir}/notify_cache.json",
                 snapshot["notify_cache"],
-            )
+            ))
+        return all(r is not False for r in results)
 
     def _build_snapshot(self) -> dict:
         return {
@@ -464,15 +496,24 @@ class SakuraDataManager:
             "notify_cache": copy.deepcopy(self.notify_cache),
         }
 
-    def save_all(self):
-        self._save_snapshot(self._build_snapshot())
+    def save_all(self) -> bool:
+        ok = self._save_snapshot(self._build_snapshot())
+        if ok:
+            logger.info("數據已安全保存")
+        else:
+            logger.error("數據保存未完全成功，請檢查上方的錯誤紀錄")
+        return ok
 
-    async def save_all_async(self):
+    async def save_all_async(self) -> bool:
         self.ensure_locks()
         async with self.save_lock:
             snapshot = self._build_snapshot()
-            await asyncio.to_thread(self._save_snapshot, snapshot)
+            ok = await asyncio.to_thread(self._save_snapshot, snapshot)
+        if ok:
             logger.info("數據已安全保存")
+        else:
+            logger.error("數據保存未完全成功，請檢查上方的錯誤紀錄")
+        return ok
 
 
 # ----------- 幽幽子的靈魂啟動 -----------

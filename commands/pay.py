@@ -33,9 +33,10 @@ class Pay(commands.Cog):
 
         try:
             amount_decimal = Decimal(amount)
+            # 先捨去到小數第二位，再檢查是否大於 0（避免 0.001 變成 0.00 仍通過）
+            amount_decimal = amount_decimal.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
             if amount_decimal <= 0:
                 raise ValueError("金額必須大於 0")
-            amount_decimal = amount_decimal.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
         except (InvalidOperation, ValueError, TypeError):
             await ctx.respond("金額格式不對哦～請輸入正數", ephemeral=True)
             return
@@ -45,20 +46,27 @@ class Pay(commands.Cog):
         recipient_id = str(member.id)
         amount_float = float(amount_decimal)
 
+        insufficient = False
         async with self.data_manager.balance_lock:
             guild_balance = self.data_manager.balance.setdefault(guild_id, {})
             sender_balance = float(guild_balance.get(sender_id, 0.0))
             if sender_balance < amount_float:
-                await ctx.respond(
-                    f"你的幽靈幣不足，目前只有 **{sender_balance:.2f}**。",
-                    ephemeral=True,
-                )
-                return
-            guild_balance[sender_id] = round(sender_balance - amount_float, 2)
-            guild_balance[recipient_id] = round(float(guild_balance.get(recipient_id, 0.0)) + amount_float, 2)
-            new_sender = guild_balance[sender_id]
-            new_recipient = guild_balance[recipient_id]
+                insufficient = True
+            else:
+                guild_balance[sender_id] = round(sender_balance - amount_float, 2)
+                guild_balance[recipient_id] = round(float(guild_balance.get(recipient_id, 0.0)) + amount_float, 2)
+                new_sender = guild_balance[sender_id]
+                new_recipient = guild_balance[recipient_id]
 
+        if insufficient:
+            await ctx.respond(
+                f"你的幽靈幣不足，目前只有 **{sender_balance:.2f}**。",
+                ephemeral=True,
+            )
+            return
+
+        # 先 defer，避免 save_all_async 耗時導致互動逾時 (10062)
+        await ctx.defer()
         await self.data_manager.save_all_async()
         embed = discord.Embed(
             title="🌸 幽靈幣轉帳成功",
@@ -69,7 +77,7 @@ class Pay(commands.Cog):
             ),
             color=discord.Color.from_rgb(255, 182, 193),
         )
-        await ctx.respond(embed=embed)
+        await ctx.followup.send(embed=embed)
         logger.info(f"{sender_id} 轉帳 {amount_float:.2f} 給 {recipient_id}")
 
 

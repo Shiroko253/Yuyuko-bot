@@ -86,36 +86,58 @@ class ServerBank(commands.Cog):
 
             # 一次性獲取鎖，批量修改記憶體
             if updates_to_apply:
+                applied = []
                 async with self.data_manager.balance_lock:
                     balance = self.data_manager.balance
                     for update in updates_to_apply:
                         if update[0] == "force_repay":
-                            await self._force_repay_in_lock(update[1], update[2], update[3], update[4], update[5])
+                            ok = await self._force_repay_in_lock(update[1], update[2], update[3], update[4], update[5])
                         elif update[0] == "penalty":
-                            self._apply_penalty_in_lock(update[1], update[2], update[3], update[4], update[5])
+                            ok = self._apply_penalty_in_lock(update[1], update[2], update[3], update[4], update[5])
+                        else:
+                            ok = False
+                        if ok:
+                            applied.append(update)
 
                 # 鎖釋放後，統一保存
                 await self.data_manager.save_all_async()
 
                 # 發送 DM (在鎖外進行，避免阻塞)
-                for update in updates_to_apply:
+                for update in applied:
                     if update[0] == "penalty":
                         await self._send_penalty_dm(update[1], update[2], update[3], update[4], update[6], update[7])
 
         except Exception as e:
             logger.error(f"❌ 逾期檢查失敗: {e}", exc_info=True)
 
+    def _current_loan_matches(self, guild_id, user_id, loan) -> bool:
+        """重新讀取目前的貸款；若已不存在、已還清或已被換成別筆貸款則回傳 False。"""
+        current = self.data_manager.personal_bank.get(guild_id, {}).get(user_id, {})
+        if not isinstance(current, dict):
+            return False
+        current_loan = current.get("loan")
+        if current_loan is None or not isinstance(current_loan, dict):
+            return False
+        if current_loan.get("repaid"):
+            return False
+        return current_loan is loan
+
     def _apply_penalty_in_lock(self, guild_id, user_id, loan, penalty_cycles, last_penalty_cycle):
         """在鎖內套用逾期懲罰"""
+        if not self._current_loan_matches(guild_id, user_id, loan):
+            return False
         new_penalties = penalty_cycles - last_penalty_cycle
         for i in range(new_penalties):
             current_cycle = last_penalty_cycle + i + 1
             if current_cycle == 1: loan["amount"] *= 2
             else: loan["amount"] *= 4
         loan["last_penalty_cycle"] = penalty_cycles
+        return True
 
     async def _force_repay_in_lock(self, guild_id, user_id, loan, days_overdue, guild):
         """在鎖內執行強制還款"""
+        if not self._current_loan_matches(guild_id, user_id, loan):
+            return False
         amount_with_interest = round(loan["amount"] * (1 + loan["interest_rate"]), 2)
         balance = self.data_manager.balance
         personal_bank = self.data_manager.personal_bank
@@ -134,6 +156,7 @@ class ServerBank(commands.Cog):
 
         deducted_bank = min(bank_balance, remaining) if remaining > 0 and bank_balance > 0 else 0.0
         if guild_id in personal_bank and user_id in personal_bank[guild_id]:
+            personal_bank[guild_id][user_id].setdefault("balance", 0.0)
             personal_bank[guild_id][user_id]["balance"] -= deducted_bank
         remaining -= deducted_bank
         recovered += deducted_bank
@@ -198,16 +221,11 @@ class ServerBank(commands.Cog):
 
     async def log_transaction(self, guild_id: str, user_id: str, amount: float, transaction_type: str):
         """記錄交易 (使用 to_thread 因為 transactions.json 未納入 DataManager)"""
-        path = os.path.join(self.data_manager.economy_dir, "transactions.json")
-        try:
-            transactions = await asyncio.to_thread(self.data_manager._load_json, path, {})
-            transactions.setdefault(guild_id, []).append({
-                "user_id": user_id, "amount": float(amount),
-                "type": transaction_type, "timestamp": datetime.now(self.tz).isoformat()
-            })
-            await asyncio.to_thread(self.data_manager._save_json, path, transactions)
-        except Exception as e:
-            logger.error(f"❌ 交易記錄失敗: {e}")
+        from utils.transactions import append_transaction
+        await append_transaction(self.data_manager, guild_id, {
+            "user_id": user_id, "amount": float(amount),
+            "type": transaction_type, "timestamp": datetime.now(self.tz).isoformat()
+        })
 
     def is_blacklisted(self, guild_id: str, user_id: str) -> bool:
         return user_id in self.data_manager.server_vault.get(guild_id, {}).get("blacklist", [])
@@ -314,6 +332,10 @@ class BankButtonsView(View):
         if interaction.user.id != self.ctx.author.id:
             await interaction.response.send_message("這不是你的金庫哦!", ephemeral=True)
             return False
+        if not await self.cog.data_manager.check_economy_enabled(interaction, "server_bank"):
+            return False
+        if not await self.cog.data_manager.check_backup_status(interaction, "server_bank"):
+            return False
         return True
 
     async def on_timeout(self):
@@ -367,32 +389,38 @@ class BankButtonsView(View):
         await interaction.response.defer(ephemeral=True)
         personal_bank = self.cog.data_manager.personal_bank
         server_vault = self.cog.data_manager.server_vault
-        loan = personal_bank.get(self.guild_id, {}).get(self.user_id, {}).get("loan")
-        
-        if not loan or loan.get("repaid"):
-            await interaction.followup.send("無需還款", ephemeral=True)
-            return
 
-        amount_with_interest = round(loan["amount"] * (1 + loan["interest_rate"]), 2)
-
+        # 讀取貸款、檢查與計算全部在鎖內進行，避免連點重複扣款
+        repay_error = None
+        amount_with_interest = 0.0
         async with self.cog.data_manager.balance_lock:
-            balance = self.cog.data_manager.balance
-            user_balance = balance.get(self.guild_id, {}).get(self.user_id, 0.0)
-            bank_balance = personal_bank.get(self.guild_id, {}).get(self.user_id, {}).get("balance", 0.0)
-            if user_balance + bank_balance < amount_with_interest:
-                await interaction.followup.send(f"餘額不足！需要 {self.cog.format_number(amount_with_interest)}", ephemeral=True)
-                return
+            loan = personal_bank.get(self.guild_id, {}).get(self.user_id, {}).get("loan")
+            if not loan or loan.get("repaid"):
+                repay_error = "無需還款"
+            else:
+                amount_with_interest = round(loan["amount"] * (1 + loan["interest_rate"]), 2)
+                balance = self.cog.data_manager.balance
+                user_balance = balance.get(self.guild_id, {}).get(self.user_id, 0.0)
+                bank_balance = personal_bank.get(self.guild_id, {}).get(self.user_id, {}).get("balance", 0.0)
+                if user_balance + bank_balance < amount_with_interest:
+                    repay_error = f"餘額不足！需要 {self.cog.format_number(amount_with_interest)}"
+                else:
+                    remaining = amount_with_interest
+                    # 手頭為負數時不從手頭扣，改由金庫支付
+                    deducted_hand = min(max(user_balance, 0.0), remaining)
+                    if deducted_hand > 0:
+                        balance.setdefault(self.guild_id, {})[self.user_id] = user_balance - deducted_hand
+                    remaining -= deducted_hand
+                    if remaining > 0:
+                        personal_bank.setdefault(self.guild_id, {}).setdefault(self.user_id, {"balance": 0.0, "loan": None})
+                        personal_bank[self.guild_id][self.user_id]["balance"] = bank_balance - remaining
+                    personal_bank[self.guild_id][self.user_id]["loan"] = None
+                    if self.guild_id in server_vault and "vault" in server_vault[self.guild_id]:
+                        server_vault[self.guild_id]["vault"]["total"] += amount_with_interest
 
-            remaining = amount_with_interest
-            deducted_hand = min(user_balance, remaining)
-            balance.setdefault(self.guild_id, {})[self.user_id] = user_balance - deducted_hand
-            remaining -= deducted_hand
-            if remaining > 0:
-                personal_bank.setdefault(self.guild_id, {}).setdefault(self.user_id, {"balance": 0.0, "loan": None})
-                personal_bank[self.guild_id][self.user_id]["balance"] = bank_balance - remaining
-            personal_bank[self.guild_id][self.user_id]["loan"] = None
-            if self.guild_id in server_vault and "vault" in server_vault[self.guild_id]:
-                server_vault[self.guild_id]["vault"]["total"] += amount_with_interest
+        if repay_error is not None:
+            await interaction.followup.send(repay_error, ephemeral=True)
+            return
 
         await self.cog.data_manager.save_all_async()
         await self.cog.log_transaction(self.guild_id, self.user_id, amount_with_interest, "repay")
@@ -419,13 +447,15 @@ class DepositModal(Modal):
         self.add_item(InputText(label="存款金額", placeholder="輸入數量...", required=True))
 
     async def callback(self, interaction):
+        if not await self.cog.data_manager.check_economy_enabled(interaction, "server_bank"): return
         if not await self.cog.data_manager.check_backup_status(interaction, "bank_deposit"): return
         await interaction.response.defer(ephemeral=True)
         
         try:
             amount = Decimal(self.children[0].value.strip())
-            if amount <= 0: raise ValueError
+            # 先四捨五入到小數第二位，再檢查是否大於 0（避免 0.001 變成 0.00 仍通過）
             amount = float(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            if amount <= 0: raise ValueError
         except (InvalidOperation, ValueError, TypeError):
             await interaction.followup.send("金額格式錯誤!", ephemeral=True)
             return
@@ -455,13 +485,15 @@ class WithdrawModal(Modal):
         self.add_item(InputText(label="取款金額", placeholder="輸入數量...", required=True))
 
     async def callback(self, interaction):
+        if not await self.cog.data_manager.check_economy_enabled(interaction, "server_bank"): return
         if not await self.cog.data_manager.check_backup_status(interaction, "bank_withdraw"): return
         await interaction.response.defer(ephemeral=True)
         
         try:
             amount = Decimal(self.children[0].value.strip())
-            if amount <= 0: raise ValueError
+            # 先四捨五入到小數第二位，再檢查是否大於 0（避免 0.001 變成 0.00 仍通過）
             amount = float(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            if amount <= 0: raise ValueError
         except (InvalidOperation, ValueError, TypeError):
             await interaction.followup.send("金額格式錯誤!", ephemeral=True)
             return
@@ -492,69 +524,85 @@ class BorrowModal(Modal):
         self.add_item(InputText(label="借貸金額", placeholder="輸入數量...", required=True))
 
     async def callback(self, interaction):
+        if not await self.cog.data_manager.check_economy_enabled(interaction, "server_bank"): return
         if not await self.cog.data_manager.check_backup_status(interaction, "bank_borrow"): return
         await interaction.response.defer(ephemeral=True)
         
         try:
             amount = Decimal(self.children[0].value.strip())
-            if amount <= 0: raise ValueError
+            # 先四捨五入到小數第二位，再檢查是否大於 0（避免 0.001 變成 0.00 仍通過）
             amount = float(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            if amount <= 0: raise ValueError
         except (InvalidOperation, ValueError, TypeError):
             await interaction.followup.send("金額格式錯誤!", ephemeral=True)
             return
 
-        if self.cog.is_blacklisted(self.guild_id, self.user_id):
-            await interaction.followup.send("你在黑名單中，無法借貸!", ephemeral=True)
-            return
-
-        credit_score = self.cog.get_credit(self.guild_id, self.user_id)
-        if credit_score <= 0:
-            await interaction.followup.send("信譽歸零，無法借貸!", ephemeral=True)
-            return
-
         server_vault = self.cog.data_manager.server_vault
-        vault_total = server_vault.get(self.guild_id, {}).get("vault", {}).get("total", 0.0)
-        if vault_total < amount:
-            await interaction.followup.send(f"國庫餘額不足 (只有 {self.cog.format_number(vault_total)})", ephemeral=True)
-            return
-
         interest_rate = calculate_interest_rate(amount)
         credit_penalty_applied = False
+        borrow_error = None
 
+        # 黑名單、信譽、國庫餘額檢查全部移到鎖內，避免同時借貸讓國庫變負數
         async with self.cog.data_manager.balance_lock:
             balance = self.cog.data_manager.balance
             personal_bank = self.cog.data_manager.personal_bank
-            
-            # 再次借貸扣信譽
-            existing_loan = personal_bank.get(self.guild_id, {}).get(self.user_id, {}).get("loan")
-            if existing_loan and not existing_loan.get("repaid"):
-                self.cog.adjust_credit(self.guild_id, self.user_id, -3, "有未還貸款時再次借貸")
-                credit_penalty_applied = True
-                credit_score = self.cog.get_credit(self.guild_id, self.user_id)
 
-            server_vault[self.guild_id]["vault"]["total"] -= amount
-            balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
-            balance[self.guild_id][self.user_id] += amount
-
-            personal_bank.setdefault(self.guild_id, {}).setdefault(self.user_id, {"balance": 0.0, "loan": None})
-            current_time = datetime.now(self.cog.tz)
-            loan_data = personal_bank[self.guild_id][self.user_id].get("loan")
-
-            if loan_data and not loan_data.get("repaid"):
-                old_amount = loan_data["amount"]
-                new_total = old_amount + amount
-                blended_rate = (old_amount * loan_data["interest_rate"] + amount * interest_rate) / new_total
-                loan_data["amount"] = new_total
-                loan_data["interest_rate"] = round(blended_rate, 4)
-                loan_data["due_date"] = (current_time + timedelta(days=5)).isoformat()
+            if self.cog.is_blacklisted(self.guild_id, self.user_id):
+                borrow_error = "你在黑名單中，無法借貸!"
+            elif self.cog.get_credit(self.guild_id, self.user_id) <= 0:
+                borrow_error = "信譽歸零，無法借貸!"
             else:
-                loan_data = {
-                    "amount": amount, "interest_rate": interest_rate,
-                    "borrowed_at": current_time.isoformat(),
-                    "due_date": (current_time + timedelta(days=5)).isoformat(),
-                    "repaid": False, "last_penalty_cycle": 0
-                }
-            personal_bank[self.guild_id][self.user_id]["loan"] = loan_data
+                vault_total = server_vault.get(self.guild_id, {}).get("vault", {}).get("total", 0.0)
+                if vault_total < amount:
+                    borrow_error = f"國庫餘額不足 (只有 {self.cog.format_number(vault_total)})"
+
+            if borrow_error is None:
+                credit_score = self.cog.get_credit(self.guild_id, self.user_id)
+                # 再次借貸扣信譽
+                existing_loan = personal_bank.get(self.guild_id, {}).get(self.user_id, {}).get("loan")
+                if existing_loan and not existing_loan.get("repaid"):
+                    self.cog.adjust_credit(self.guild_id, self.user_id, -3, "有未還貸款時再次借貸")
+                    credit_penalty_applied = True
+                    credit_score = self.cog.get_credit(self.guild_id, self.user_id)
+
+                server_vault.setdefault(self.guild_id, {}).setdefault("vault", {"total": 0.0, "contributions": {}})
+                server_vault[self.guild_id]["vault"]["total"] -= amount
+                balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
+                balance[self.guild_id][self.user_id] += amount
+
+                personal_bank.setdefault(self.guild_id, {}).setdefault(self.user_id, {"balance": 0.0, "loan": None})
+                current_time = datetime.now(self.cog.tz)
+                loan_data = personal_bank[self.guild_id][self.user_id].get("loan")
+
+                if loan_data and not loan_data.get("repaid"):
+                    old_amount = loan_data["amount"]
+                    new_total = old_amount + amount
+                    blended_rate = (old_amount * loan_data["interest_rate"] + amount * interest_rate) / new_total
+                    loan_data["amount"] = new_total
+                    loan_data["interest_rate"] = round(blended_rate, 4)
+                    # 已逾期的債務不重設還款期限
+                    overdue = False
+                    try:
+                        due = datetime.fromisoformat(loan_data["due_date"])
+                        if due.tzinfo is None:
+                            due = due.replace(tzinfo=self.cog.tz)
+                        overdue = (current_time - due).days >= 0
+                    except (TypeError, ValueError, KeyError):
+                        overdue = False
+                    if not overdue:
+                        loan_data["due_date"] = (current_time + timedelta(days=5)).isoformat()
+                else:
+                    loan_data = {
+                        "amount": amount, "interest_rate": interest_rate,
+                        "borrowed_at": current_time.isoformat(),
+                        "due_date": (current_time + timedelta(days=5)).isoformat(),
+                        "repaid": False, "last_penalty_cycle": 0
+                    }
+                personal_bank[self.guild_id][self.user_id]["loan"] = loan_data
+
+        if borrow_error is not None:
+            await interaction.followup.send(borrow_error, ephemeral=True)
+            return
 
         await self.cog.data_manager.save_all_async()
         await self.cog.log_transaction(self.guild_id, self.user_id, amount, "borrow")
@@ -562,7 +610,7 @@ class BorrowModal(Modal):
 
         embed = discord.Embed(title="🌸 借貸成功！", color=discord.Color.from_rgb(255, 215, 0))
         embed.add_field(name="💰 金額", value=f"**{amount:,.2f}** 幽靈幣", inline=False)
-        embed.add_field(name="📋 條款", value=f"```yaml\n利息: {interest_rate * 100:.0f}%\n需還: {self.cog.format_number(loan_data['amount'] * (1 + interest_rate))}\n截止: {datetime.fromisoformat(loan_data['due_date']).strftime('%Y-%m-%d')}\n```", inline=False)
+        embed.add_field(name="📋 條款", value=f"```yaml\n利息: {loan_data['interest_rate'] * 100:.0f}%\n需還: {self.cog.format_number(loan_data['amount'] * (1 + loan_data['interest_rate']))}\n截止: {datetime.fromisoformat(loan_data['due_date']).strftime('%Y-%m-%d')}\n```", inline=False)
         if credit_penalty_applied:
             filled = max(0, min(10, int(credit_score)))
             bar = "⬛" * 10 if credit_score <= 0 else ("🟢" if credit_score >= 8 else "🟡" if credit_score >= 5 else "🔴") * filled + "⬜" * (10 - filled)
