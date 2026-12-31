@@ -3,7 +3,8 @@ import os
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
-DB_PATH = "example.db"
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sakura_bot.db")
+
 
 def init_db():
     try:
@@ -11,9 +12,8 @@ def init_db():
         c = conn.cursor()
         c.execute("""
             CREATE TABLE IF NOT EXISTS BackgroundInfo (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id TEXT NOT NULL,
-                info TEXT NOT NULL
+                user_id TEXT PRIMARY KEY,
+                info TEXT
             )
         """)
         conn.commit()
@@ -21,31 +21,31 @@ def init_db():
     except sqlite3.Error as e:
         messagebox.showerror("資料庫錯誤", str(e))
 
+
 def add_background_info(user_id, new_info):
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        c.execute("""INSERT INTO BackgroundInfo (user_id, info) VALUES (?, ?)""", (user_id, new_info))
+        c.execute(
+            """INSERT INTO BackgroundInfo (user_id, info) VALUES (?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET info = excluded.info""",
+            (user_id, new_info),
+        )
         conn.commit()
         conn.close()
     except sqlite3.Error as e:
         messagebox.showerror("資料庫錯誤", str(e))
 
+
 def add_bulk_background_info(user_id, info_list):
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        c = conn.cursor()
-        c.executemany("""INSERT INTO BackgroundInfo (user_id, info) VALUES (?, ?)""", [(user_id, info) for info in info_list])
-        conn.commit()
-        conn.close()
-    except sqlite3.Error as e:
-        messagebox.showerror("資料庫錯誤", str(e))
+    add_background_info(user_id, "\n".join(info_list))
+
 
 def get_all_background_info():
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        c.execute("""SELECT id, user_id, info FROM BackgroundInfo""")
+        c.execute("""SELECT user_id, info FROM BackgroundInfo""")
         rows = c.fetchall()
         conn.close()
         return rows
@@ -53,54 +53,54 @@ def get_all_background_info():
         messagebox.showerror("資料庫錯誤", str(e))
         return []
 
-def delete_background_info_by_id(record_id):
+
+def delete_background_info_by_id(user_id):
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        c.execute("DELETE FROM BackgroundInfo WHERE id = ?", (record_id,))
+        c.execute("DELETE FROM BackgroundInfo WHERE user_id = ?", (user_id,))
         conn.commit()
         conn.close()
     except sqlite3.Error as e:
         messagebox.showerror("資料庫錯誤", str(e))
 
-def delete_bulk_background_info(record_ids):
+
+def delete_bulk_background_info(user_ids):
+    if not user_ids:
+        return
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        placeholders = ",".join(["?"] * len(record_ids))
-        query = f"DELETE FROM BackgroundInfo WHERE id IN ({placeholders})"
-        c.execute(query, record_ids)
+        placeholders = ",".join(["?"] * len(user_ids))
+        query = f"DELETE FROM BackgroundInfo WHERE user_id IN ({placeholders})"
+        c.execute(query, user_ids)
         conn.commit()
         conn.close()
     except sqlite3.Error as e:
         messagebox.showerror("資料庫錯誤", str(e))
 
-def update_background_info(record_id, new_user_id=None, new_info=None, new_id=None):
+
+def update_background_info(user_id, new_user_id=None, new_info=None):
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        # 依選項選擇要更新哪個欄位
-        if new_id is not None:
-            # 先檢查 new_id 是否已存在
-            c.execute("SELECT id FROM BackgroundInfo WHERE id = ?", (new_id,))
+        if new_user_id is not None and new_user_id != user_id:
+            c.execute("SELECT user_id FROM BackgroundInfo WHERE user_id = ?", (new_user_id,))
             if c.fetchone():
                 conn.close()
-                messagebox.showerror("錯誤", f"ID {new_id} 已存在，請選擇其他ID")
+                messagebox.showerror("錯誤", f"使用者ID {new_user_id} 已存在")
                 return False
-            # 更新 id（先更新其他欄位再改 id）
-            c.execute("UPDATE BackgroundInfo SET id = ? WHERE id = ?", (new_id, record_id))
-            conn.commit()
-        if new_user_id is not None:
-            c.execute("UPDATE BackgroundInfo SET user_id = ? WHERE id = ?", (new_user_id, record_id if new_id is None else new_id))
-            conn.commit()
+            c.execute("UPDATE BackgroundInfo SET user_id = ? WHERE user_id = ?", (new_user_id, user_id))
+            user_id = new_user_id
         if new_info is not None:
-            c.execute("UPDATE BackgroundInfo SET info = ? WHERE id = ?", (new_info, record_id if new_id is None else new_id))
-            conn.commit()
+            c.execute("UPDATE BackgroundInfo SET info = ? WHERE user_id = ?", (new_info, user_id))
+        conn.commit()
         conn.close()
         return True
     except sqlite3.Error as e:
         messagebox.showerror("資料庫錯誤", str(e))
         return False
+
 
 class BackgroundInfoApp:
     def __init__(self, master):
@@ -124,13 +124,11 @@ class BackgroundInfoApp:
 
         frm_list = tk.Frame(self.master)
         frm_list.pack(fill=tk.BOTH, expand=True)
-        self.tree = ttk.Treeview(frm_list, columns=("ID", "UserID", "Info"), show="headings", selectmode="extended")
-        self.tree.heading("ID", text="ID")
+        self.tree = ttk.Treeview(frm_list, columns=("UserID", "Info"), show="headings", selectmode="extended")
         self.tree.heading("UserID", text="使用者ID")
         self.tree.heading("Info", text="背景資訊")
-        self.tree.column("ID", width=50)
-        self.tree.column("UserID", width=100)
-        self.tree.column("Info", width=400)
+        self.tree.column("UserID", width=160)
+        self.tree.column("Info", width=460)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar = ttk.Scrollbar(frm_list, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscroll=scrollbar.set)
@@ -179,21 +177,18 @@ class BackgroundInfoApp:
             messagebox.showinfo("提示", "請先選取要刪除的資料")
             return
         for item in selected:
-            record_id = self.tree.item(item)["values"][0]
-            delete_background_info_by_id(record_id)
+            user_id = self.tree.item(item)["values"][0]
+            delete_background_info_by_id(user_id)
         self.refresh_list()
 
     def bulk_delete_ids(self):
-        id_str = simpledialog.askstring("批量刪除", "請輸入要刪除的ID, 以逗號分隔：")
+        id_str = simpledialog.askstring("批量刪除", "請輸入要刪除的使用者ID, 以逗號分隔：")
         if not id_str:
             return
-        try:
-            id_list = [int(s) for s in id_str.split(",") if s.strip().isdigit()]
-            if id_list:
-                delete_bulk_background_info(id_list)
-                self.refresh_list()
-        except Exception as e:
-            messagebox.showerror("錯誤", str(e))
+        id_list = [s.strip() for s in id_str.split(",") if s.strip()]
+        if id_list:
+            delete_bulk_background_info(id_list)
+            self.refresh_list()
 
     def on_edit(self, event):
         item = self.tree.identify_row(event.y)
@@ -206,44 +201,36 @@ class BackgroundInfoApp:
         if not selected:
             messagebox.showinfo("提示", "請先選取要修改的資料")
             return
-        # 只允許多選時第一筆
         self.modify_item(selected[0])
 
     def modify_item(self, item):
         record = self.tree.item(item)["values"]
-        record_id, user_id, info = record
+        user_id, info = record
 
-        # 讓用戶選擇要修改哪一欄
         modify_field = simpledialog.askstring(
-            "選擇欄位", 
-            "要修改哪一欄？請輸入: id、user_id、info"
+            "選擇欄位",
+            "要修改哪一欄？請輸入: user_id、info"
         )
         if not modify_field:
             return
         modify_field = modify_field.strip().lower()
-        if modify_field == "id":
-            new_id = simpledialog.askinteger("修改ID", f"原ID: {record_id}\n輸入新ID：", initialvalue=record_id)
-            if new_id is not None and new_id != record_id:
-                ok = update_background_info(record_id, new_id=new_id)
-                if ok:
-                    messagebox.showinfo("成功", "ID 修改成功！")
-                    self.refresh_list()
-        elif modify_field == "user_id":
+        if modify_field == "user_id":
             new_user_id = simpledialog.askstring("修改使用者ID", f"原使用者ID: {user_id}\n輸入新使用者ID：", initialvalue=user_id)
             if new_user_id is not None and new_user_id != user_id:
-                ok = update_background_info(record_id, new_user_id=new_user_id)
+                ok = update_background_info(user_id, new_user_id=new_user_id)
                 if ok:
                     messagebox.showinfo("成功", "使用者ID 修改成功！")
                     self.refresh_list()
         elif modify_field == "info":
             new_info = simpledialog.askstring("修改背景資訊", f"原背景資訊: {info}\n輸入新背景資訊：", initialvalue=info)
             if new_info is not None and new_info != info:
-                ok = update_background_info(record_id, new_info=new_info)
+                ok = update_background_info(user_id, new_info=new_info)
                 if ok:
                     messagebox.showinfo("成功", "背景資訊 修改成功！")
                     self.refresh_list()
         else:
-            messagebox.showwarning("欄位錯誤", "請輸入 id、user_id 或 info")
+            messagebox.showwarning("欄位錯誤", "請輸入 user_id 或 info")
+
 
 if __name__ == "__main__":
     init_db()

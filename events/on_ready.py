@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import os
 import time
 from datetime import datetime, timezone
 import discord
@@ -21,7 +23,7 @@ class SakuraAwakening(commands.Cog):
         # [Debug 修復 #2] 修正註解以符合程式碼邏輯
         # 原因：asyncio.Lock 是綁定到 Event Loop 的，只要 Bot 沒有重啟 (Event Loop 不變)，
         # Lock 就不需要重新建立。保留 is None 判斷可避免重複建立，效能更好。
-        if self.bot.data_manager.save_lock is None:
+        if self.bot.data_manager._save_lock is None:
             self.bot.data_manager.setup_locks()
 
         # [Debug 修復 #3] 將 change_presence 移到 ready_fired 判斷之前
@@ -36,12 +38,59 @@ class SakuraAwakening(commands.Cog):
         except discord.HTTPException as e:
             logger.error(f"設置狀態失敗：{e}")
 
+        # 資料檔損壞時，私訊通知主人一次（若寄送失敗，下次 on_ready 可重試）
+        lock = getattr(self.bot, "_data_integrity_dm_lock", None)
+        if not isinstance(lock, asyncio.Lock):
+            lock = None
+        if lock is None:
+            lock = asyncio.Lock()
+            self.bot._data_integrity_dm_lock = lock
+        async with lock:
+          try:
+            dm = self.bot.data_manager
+            _legacy_pvp_path = os.path.join(dm.economy_dir, "pvp_active_games.json")
+            if os.path.exists(_legacy_pvp_path) and os.path.abspath(_legacy_pvp_path) not in type(dm)._protected_json_files:
+                _legacy_pvp = type(dm)._load_json(_legacy_pvp_path)
+                if not isinstance(_legacy_pvp, dict):
+                    logger.critical("PVP 進行中紀錄 %s 格式非 dict，已保留副本並保護原檔", _legacy_pvp_path)
+                    type(dm)._protect_corrupt_json(_legacy_pvp_path)
+            if dm.economy_data_corrupted() and not getattr(self.bot, "_data_integrity_dm_sent", False):
+                import os as _os
+                import main as _main
+                _env_aid = (_os.getenv("AUTHOR_ID") or "").strip()
+                author_id = int(_env_aid) if _env_aid.isdigit() else int(getattr(_main, "AUTHOR_ID", 0) or 0)
+                logger.critical("經濟資料檔損壞，經濟系統已暫停：%s", dm.protected_files_report())
+                if author_id:
+                    owner = self.bot.get_user(int(author_id)) or await self.bot.fetch_user(int(author_id))
+                    if owner:
+                        await owner.send(
+                            "⚠️ **經濟系統資料異常**\n"
+                            "以下資料檔在啟動時無法讀取，已保留副本，修復前不會被覆寫，經濟系統已暫停使用：\n"
+                            + dm.protected_files_report()
+                            + "\n請用副本或備份修復原檔後重新啟動。"
+                        )
+                        self.bot._data_integrity_dm_sent = True
+          except Exception as e:
+            logger.error(f"通知主人資料異常失敗：{e}")
+
         # 防止重複執行初始化邏輯（Discord 斷線重連會再次觸發 on_ready）
         if self.ready_fired:
             logger.info("幽幽子重新連接，無需再次初始化核心資料")
             return
         
         self.ready_fired = True
+
+        # 重啟後，單人 21 點若仍是進行中，計時器已遺失，退還實際賭注並結束該局
+        try:
+            from utils.blackjack_recovery import refund_ongoing_solo_games, refund_persisted_pvp_games
+            refunded = await refund_ongoing_solo_games(self.bot.data_manager)
+            if refunded:
+                logger.info(f"已退還 {refunded} 局未完成的單人 21 點賭注")
+            pvp_refunded = await refund_persisted_pvp_games(self.bot.data_manager)
+            if pvp_refunded:
+                logger.info(f"已退還 {pvp_refunded} 局未完成的 PVP 21 點賭注")
+        except Exception as e:
+            logger.exception(f"退還未完成的單人 21 點賭注失敗：{e}")
 
         try:
             logger.info(f"幽幽子已現身：{self.bot.user} (ID: {self.bot.user.id})")

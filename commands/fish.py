@@ -40,6 +40,7 @@ class FishingButtons(discord.ui.View):
         self.main_job = main_job
         self.sub_job = sub_job
         self.original_message = None
+        self._saved = False
 
         # 如果是空軍，移除「保存漁獲」按鈕
         if self.latest_fish_data.get("is_empty_handed"):
@@ -138,13 +139,23 @@ class FishingButtons(discord.ui.View):
         # [修復] 獲取 commands_error_logger
         commands_error_logger = logging.getLogger("SakuraBot.CommandsError")
         
+        if getattr(type(self.data_manager), "economy_data_corrupted", lambda: False)():
+            await interaction.response.send_message("經濟系統資料異常，已暫停使用，請通知管理員～", ephemeral=True)
+            return
         if self.data_manager.is_backing_up:
             await interaction.response.send_message("⚠️ 幽幽子正在備份，請稍候～", ephemeral=True)
             return
         
         user_id = str(interaction.user.id)
         guild_id = str(interaction.guild.id) if interaction.guild else "DM"
-        
+
+        if self._saved:
+            await interaction.response.send_message("🌸 這條漁獲已經封存過了哦～", ephemeral=True)
+            return
+        # 在任何 await 之前先標記，避免連點重複保存同一條魚
+        self._saved = True
+        written = False
+
         try:
             button.disabled = True
             button.label = "封存中..."
@@ -161,8 +172,20 @@ class FishingButtons(discord.ui.View):
             fishing_data = self.data_manager.fishingbackpack
             async with self.data_manager.balance_lock:
                 fishing_data.setdefault(user_id, {}).setdefault(guild_id, {"fishes": []})["fishes"].append(fish_record)
+            written = True
             
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("保存漁獲寫檔失敗 guild=%s user=%s", guild_id, user_id)
+                # 漁獲已在記憶體中，保持 _saved=True 避免重複加入；把按鈕恢復成可辨識的狀態
+                button.disabled = True
+                button.label = "⚠️ 已記錄，保存失敗"
+                button.style = discord.ButtonStyle.danger
+                try:
+                    await interaction.edit_original_response(view=self)
+                except Exception:
+                    pass
+                await interaction.followup.send("⚠️ 資料保存失敗，這次漁獲可能無法保留，請通知管理員～", ephemeral=True)
+                return
 
             button.label = "✅ 已封存"
             button.style = discord.ButtonStyle.success
@@ -172,24 +195,41 @@ class FishingButtons(discord.ui.View):
             
         except discord.NotFound:
             logger.warning(f"用戶 {user_id} 的釣魚訊息已被刪除，無法保存漁獲")
+            if not written:
+                self._saved = False
         except discord.HTTPException as e:
             logger.error(f"保存漁獲時 Discord API 錯誤: {e}")
             try:
-                button.disabled = False
-                button.label = "💾 保存櫻花漁獲"
-                button.style = discord.ButtonStyle.blurple
-                await interaction.edit_original_response(view=self)
+                # 只有資料尚未寫入時才重新開放按鈕
+                if not written:
+                    self._saved = False
+                    button.disabled = False
+                    button.label = "💾 保存櫻花漁獲"
+                    button.style = discord.ButtonStyle.blurple
+                    await interaction.edit_original_response(view=self)
                 
-                error_embed = discord.Embed(
-                    title="❌ 保存漁獲失敗",
-                    description=(
-                        "哎呀～櫻花湖的記憶有點模糊了...\n"
-                        "你的漁獲**沒有被保存**，請重新點擊保存按鈕再試一次。\n\n"
-                        "*如果反覆失敗，請使用 `/feedback` 回報*"
-                    ),
-                    color=discord.Color.red()
-                )
-                error_embed.set_footer(text="請重試 · 幽幽子")
+                if written:
+                    error_embed = discord.Embed(
+                        title="⚠️ 已保存，但畫面更新失敗",
+                        description=(
+                            "你的漁獲**已經保存**到背包了，只是畫面沒能更新。\n"
+                            "請不要重複點擊保存按鈕，可以用 `/fish_back` 確認背包。\n\n"
+                            "*如果背包裡沒有這條魚，請使用 `/feedback` 回報*"
+                        ),
+                        color=discord.Color.orange()
+                    )
+                    error_embed.set_footer(text="漁獲已保存 · 幽幽子")
+                else:
+                    error_embed = discord.Embed(
+                        title="❌ 保存漁獲失敗",
+                        description=(
+                            "哎呀～櫻花湖的記憶有點模糊了...\n"
+                            "你的漁獲**沒有被保存**，請重新點擊保存按鈕再試一次。\n\n"
+                            "*如果反覆失敗，請使用 `/feedback` 回報*"
+                        ),
+                        color=discord.Color.red()
+                    )
+                    error_embed.set_footer(text="請重試 · 幽幽子")
                 await interaction.followup.send(embed=error_embed, ephemeral=True)
             except Exception as e2:
                 # [修復] 記錄錯誤
@@ -200,12 +240,14 @@ class FishingButtons(discord.ui.View):
         except Exception as e:
             logger.error(f"保存漁獲時發生嚴重錯誤: {e}", exc_info=True)
             
-            # 嘗試恢復按鈕狀態
+            # 嘗試恢復按鈕狀態（只有資料尚未寫入時）
             try:
-                button.disabled = False
-                button.label = "💾 保存櫻花漁獲"
-                button.style = discord.ButtonStyle.blurple
-                await interaction.edit_original_response(view=self)
+                if not written:
+                    self._saved = False
+                    button.disabled = False
+                    button.label = "💾 保存櫻花漁獲"
+                    button.style = discord.ButtonStyle.blurple
+                    await interaction.edit_original_response(view=self)
             except Exception as e2:
                 # [修復] 記錄恢復按鈕失敗的錯誤
                 commands_error_logger.error(
@@ -258,6 +300,7 @@ class Fish(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.data_manager = bot.data_manager
         self.rarity_weights_cache = None
 
     def get_fish_data(self) -> Optional[List[dict]]:

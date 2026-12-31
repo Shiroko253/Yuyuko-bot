@@ -17,6 +17,7 @@ class FishRates(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.data_manager = bot.data_manager
         
         # [Debug 修復] 初始化繪圖鎖為 None
         # 原因：Python 3.10+ 規定 asyncio.Lock 必須在 running event loop 中建立
@@ -44,7 +45,8 @@ class FishRates(commands.Cog):
             "uncommon": 30.0,
             "rare": 15.0,
             "legendary": 4.0,
-            "deify": 1.0
+            "deify": 1.0,
+            "unknown": 0.5
         }
 
     def get_rarity_display_info(self) -> dict:
@@ -70,7 +72,8 @@ class FishRates(commands.Cog):
         colors = []
         for r in rarities:
             info = display_info.get(r, {"name": r.capitalize(), "color": "#95A5A6"})
-            labels.append(f"{r.capitalize()}\n{rarity_weights[r]}%")
+            total_weight = sum(rarity_weights.values()) or 1.0
+            labels.append(f"{r.capitalize()}\n{(rarity_weights[r] / total_weight * 100):.1f}%")
             colors.append(info["color"])
 
         explode = []
@@ -128,10 +131,10 @@ class FishRates(commands.Cog):
         description="🌸 查看櫻花湖的釣魚機率～幽幽子為你揭開冥界的奧秘"
     )
     async def fish_rates(self, ctx: ApplicationContext):
-        await ctx.defer()
-        
         if not await self.data_manager.check_economy_enabled(ctx, "fish_rates"):
             return
+
+        await ctx.defer()
 
         try:
             rarity_weights = self.get_rarity_weights()
@@ -153,7 +156,7 @@ class FishRates(commands.Cog):
             for rarity, weight in sorted_items:
                 info = display_info.get(rarity, {"name": rarity.capitalize(), "emoji": "⚪"})
                 prob_lines.append(
-                    f"{info['emoji']} {info['name']} ({rarity.capitalize()}): **{weight}%**"
+                    f"{info['emoji']} {info['name']} ({rarity.capitalize()}): **{(weight / (sum(rarity_weights.values()) or 1.0) * 100):.2f}%**"
                 )
 
             embed = discord.Embed(

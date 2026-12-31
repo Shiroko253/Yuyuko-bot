@@ -29,6 +29,10 @@ class ResetJob(commands.Cog):
         if not await self.data_manager.check_economy_enabled(ctx, "reset_job"):
             return
     
+        if not ctx.guild:
+            await ctx.respond("職業重置只能在伺服器裡使用哦～", ephemeral=True)
+            return
+
         guild_id = str(ctx.guild.id)
         user_id = str(ctx.author.id)
 
@@ -138,6 +142,8 @@ class ConfirmResetView(discord.ui.View):
     @discord.ui.button(label="是，放下職業", style=discord.ButtonStyle.green, emoji="🌸")
     async def confirm(self, button: discord.ui.Button, interaction: discord.Interaction):
         try:
+            if not await self.parent_cog.data_manager.check_backup_status(interaction, "reset_job"):
+                return
             await interaction.response.defer(ephemeral=True)
 
             # [Debug 修復 #2] 直接操作記憶體中的 user_config
@@ -158,10 +164,14 @@ class ConfirmResetView(discord.ui.View):
 
             # 修改記憶體
             user_config[self.guild_id][self.user_id]["job"] = None
+            user_config[self.guild_id][self.user_id].pop("sub_job", None)
             user_config[self.guild_id][self.user_id]["work_cooldown"] = None
 
             # [Debug 修復 #2] 鎖釋放後，統一呼叫 save_all_async 保存
-            await self.parent_cog.data_manager.save_all_async()
+            if await self.parent_cog.data_manager.save_all_async() is False:
+                logger.critical("reset_job 保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+                await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                return
 
             success_embed = discord.Embed(
                 title="🌸 職業已隨櫻花飄散",

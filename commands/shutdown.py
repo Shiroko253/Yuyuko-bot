@@ -8,7 +8,16 @@ import aiohttp
 
 logger = logging.getLogger("SakuraBot.Shutdown")
 
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 OFFLINE_WEBHOOK_URL = os.getenv("OFFLINE_WEBHOOK_URL")
 
 
@@ -35,6 +44,7 @@ async def send_webhook_message(bot, content: str, color: discord.Color):
             webhook = discord.Webhook.from_url(OFFLINE_WEBHOOK_URL, session=temp_session)
             await webhook.send(embed=embed)
             logger.info("✅ 關機 Webhook 訊息已發送")
+        await asyncio.sleep(0.25)
 
     except Exception as e:
         logger.error(f"❌ 發送 Webhook 失敗: {e}")

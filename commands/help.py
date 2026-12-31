@@ -7,7 +7,16 @@ import os
 
 logger = logging.getLogger("SakuraBot.Help")
 
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 
 
 class HelpCog(commands.Cog):
@@ -57,7 +66,10 @@ class HelpCog(commands.Cog):
                     "> `reset_job` - 重選人生道路，換個新身分！\n"
                     "> `leaderboard` - 富豪榜在此，誰才是最閃耀明星？\n"
                     "> `shop` - 補充體力，換些神奇的小道具吧～\n"
-                    "> `backpack` - 打開背包，看看幽幽子幫妳收集了什麼好東西！"
+                    "> `backpack` - 打開背包，看看幽幽子幫妳收集了什麼好東西！\n"
+                    "> `server_bank` - 和幽幽子的櫻花金庫互動～\n"
+                    "> `credit` - 查詢借貸信譽值\n"
+                    "> `toggle_economy` - 管理員開關幽靈幣系統"
                 ),
                 color=discord.Color.from_rgb(251, 178, 218)
             ),
@@ -83,7 +95,11 @@ class HelpCog(commands.Cog):
                     "> `server_info` - 白玉樓的祕密資料都在這裡，來窺探一下吧～\n"
                     "> `user_info` - 查詢成員資料，妳會被誰吸引注意呢？\n"
                     "> `feedback` - 發現bug快告訴幽幽子，妳的心聲幽幽子都收到！\n"
-                    "> `quiz` - 挑戰知識問答，和幽幽子一起變聰明～"
+                    "> `quiz` - 挑戰知識問答，和幽幽子一起變聰明～\n"
+                    "> `about-bot` - 認識幽幽子\n"
+                    "> `invite` - 邀請幽幽子到你的伺服器\n"
+                    "> `notify` - 設定天氣或空氣品質推播\n"
+                    "> `clear` - 清理頻道訊息"
                 ),
                 color=discord.Color.from_rgb(251, 178, 218)
             ),
@@ -107,6 +123,22 @@ class HelpCog(commands.Cog):
                 ),
                 color=discord.Color.from_rgb(251, 178, 218)
             ),
+            "music": discord.Embed(
+                title="🎶 幽幽子的櫻花留聲機 🎶",
+                description=(
+                    "想聽歌的話，先走進語音頻道，再叫幽幽子過來吧～\n"
+                    "> `join` - 讓幽幽子進入你所在的語音頻道\n"
+                    "> `leave` - 停止播放、清空歌單並離開\n"
+                    "> `play` - 用 SoundCloud 歌名或連結點歌\n"
+                    "> `skip` - 跳過現在這首\n"
+                    "> `stop` - 停止並清空歌單，但先留在頻道\n"
+                    "> `queue` - 查看等等要唱的歌\n"
+                    "> `nowplaying` - 查看現在正在唱的歌\n"
+                    "> `pause` / `resume` - 暫停或繼續\n"
+                    "> `volume` - 調整音量，範圍 0 到 100"
+                ),
+                color=discord.Color.from_rgb(251, 178, 218)
+            ),
         }
         for embed in embed_dict.values():
             embed.set_footer(text=footer_comment)
@@ -124,6 +156,7 @@ class HelpCog(commands.Cog):
             discord.SelectOption(label="管理權杖", description="只有管理員能用的命令唷", value="admin", emoji="🔒"),
             discord.SelectOption(label="釣魚娛樂", description="放鬆心情，釣魚好運來", value="fishing", emoji="🎣"),
             discord.SelectOption(label="賭場遊戲", description="挑戰運氣和膽識！", value="gambling", emoji="🎰"),
+            discord.SelectOption(label="櫻花留聲機", description="在語音頻道點歌聽歌", value="music", emoji="🎶"),
         ]
         if is_author or is_admin:
             options.append(

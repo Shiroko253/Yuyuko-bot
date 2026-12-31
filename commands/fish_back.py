@@ -100,7 +100,7 @@ class FishBackView(discord.ui.View):
         if not fishes_on_page:
             embed.description = (
                 "❌ 你還沒有捕到任何魚～\n\n"
-                "櫻花湖靜待你的身影，快去使用 `/fishing` 試試手氣吧！"
+                "櫻花湖靜待你的身影，快去使用 `/fish` 試試手氣吧！"
             )
             embed.set_footer(text="幽幽子在湖邊等你來釣魚～")
             return embed
@@ -116,7 +116,10 @@ class FishBackView(discord.ui.View):
             rarity_name = RARITY_NAMES.get(rarity, "未知")
             rarity_emoji = RARITY_EMOJIS.get(rarity, "❓")
             fish_name = fish.get("name", "未知魚種")
-            size = fish.get("size", 0)
+            try:
+                size = float(fish.get("size", 0) or 0)
+            except (TypeError, ValueError):
+                size = 0.0
             rod = fish.get("rod", "未知釣竿")
 
             caught_at = fish.get("caught_at", "未知時間")
@@ -170,10 +173,10 @@ class FishBack(commands.Cog):
     )
     async def fish_back(self, ctx: ApplicationContext):
         # 純查詢指令，不需要 check_backup_status 攔截
-        await ctx.defer(ephemeral=True)
-        
         if not await self.data_manager.check_economy_enabled(ctx, "fish_back"):
             return
+
+        await ctx.defer(ephemeral=True)
 
         user_id = str(ctx.user.id)
         guild_id = str(ctx.guild.id) if ctx.guild else "dm"
@@ -189,7 +192,7 @@ class FishBack(commands.Cog):
             if not user_fishes:
                 await ctx.followup.send(
                     "❌ 你還沒有捕到任何魚～\n\n"
-                    "櫻花湖靜待你的身影！快去使用 `/fishing` 試試手氣吧！",
+                    "櫻花湖靜待你的身影！快去使用 `/fish` 試試手氣吧！",
                     ephemeral=True
                 )
                 logger.info(f"{ctx.user} 尚未有任何釣魚記錄")

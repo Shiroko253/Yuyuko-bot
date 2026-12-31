@@ -14,6 +14,7 @@ class Balance(commands.Cog):
 
     def __init__(self, bot: discord.Bot):
         self.bot = bot
+        self.data_manager = bot.data_manager
         self.yuyuko_comments = [
             "嘻嘻，你的幽靈幣數量真有趣呢～",
             "這些幽靈幣，會帶來什麼樣的命運呢？",

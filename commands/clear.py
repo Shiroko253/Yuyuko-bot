@@ -32,6 +32,9 @@ class Clear(commands.Cog):
         await ctx.defer(ephemeral=True)
 
         try:
+            if not ctx.guild or not hasattr(ctx.channel, "purge"):
+                await ctx.followup.send("這個指令只能在伺服器文字頻道使用哦～", ephemeral=True)
+                return
             cutoff_date = datetime.now(tz=timezone.utc) - timedelta(days=14)
             deleted = await ctx.channel.purge(limit=amount, after=cutoff_date)
             deleted_count = len(deleted)

@@ -4,7 +4,16 @@ from decimal import Decimal, ROUND_DOWN, InvalidOperation
 import discord
 from discord.ext import commands
 
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 logger = logging.getLogger("SakuraBot.RemoveMoney")
 
 
@@ -88,6 +97,10 @@ class RemoveMoney(commands.Cog):
                 await ctx.respond(embed=embed, ephemeral=True)
                 return
 
+            if not ctx.guild:
+                await ctx.respond("這個命令只能在伺服器裡用唷～", ephemeral=True)
+                return
+
             guild_id = str(ctx.guild.id)
             recipient_id = str(member.id)
 
@@ -103,7 +116,10 @@ class RemoveMoney(commands.Cog):
                 self.data_manager.balance[guild_id][recipient_id] = float(new_balance)
 
             # 鎖釋放後再保存
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("removemoney 保存失敗 guild=%s user=%s", guild_id, recipient_id)
+                await ctx.respond("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                return
 
             actual_removed = current_balance - new_balance
 

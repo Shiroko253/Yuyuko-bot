@@ -49,10 +49,10 @@ class UserInfo(commands.Cog):
                 job = user_info_dict.get("job", "無職業")
                 
                 # 向下相容 Stamina (體力值) 系統
-                stamina = user_info_dict.get("stamina", user_info_dict.get("MP", 0))
-                max_stamina = user_info_dict.get("max_stamina", 200)
+                stamina = user_info_dict.get("stamina", user_info_dict.get("MP", 20))
+                max_stamina = user_info_dict.get("max_stamina", 20)
             else:
-                work_cooldown, job, stamina, max_stamina = "N/A", "N/A", 0, 200
+                work_cooldown, job, stamina, max_stamina = "N/A", "N/A", 0, 20
 
             # 獲取橫幅 (Banner)
             banner_url = None
@@ -203,7 +203,7 @@ class UserInfo(commands.Cog):
                 label="Discord 個人資料",
                 style=discord.ButtonStyle.link,
                 emoji="👤",
-                url=f"discord://-/users/{user.id}"
+                url=f"https://discord.com/users/{user.id}"
             ))
 
             await ctx.followup.send(embeds=embeds, view=view)

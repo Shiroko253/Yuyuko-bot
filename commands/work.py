@@ -44,8 +44,6 @@ class Work(commands.Cog):
             if not await self.data_manager.check_economy_enabled(ctx, "work"):
                 return
 
-            await ctx.defer(ephemeral=False)
-
             if ctx.guild is None:
                 await ctx.respond(
                     embed=discord.Embed(
@@ -56,6 +54,8 @@ class Work(commands.Cog):
                     ephemeral=True
                 )
                 return
+
+            await ctx.defer(ephemeral=False)
 
             guild_id = str(ctx.guild.id)
             user_id = str(ctx.user.id)
@@ -152,6 +152,8 @@ class Work(commands.Cog):
             if last_cooldown_str:
                 try:
                     cooldown_time = datetime.fromisoformat(last_cooldown_str)
+                    if cooldown_time.tzinfo is None:
+                        cooldown_time = cooldown_time.replace(tzinfo=now.tzinfo)
                 except Exception:
                     cooldown_time = None
 
@@ -172,21 +174,77 @@ class Work(commands.Cog):
             reward = random.randint(job_data["min"], job_data["max"])
 
             # [Debug 修復] balance_lock 內只做記憶體操作
+            work_error = None
+            cooldown_remaining = None
             async with self.data_manager.balance_lock:
-                balance = self.data_manager.balance
-                balance.setdefault(guild_id, {}).setdefault(user_id, 0.0)
-                old_balance = balance[guild_id][user_id]
-                balance[guild_id][user_id] += reward
-                new_balance = balance[guild_id][user_id]
+                # 在鎖內重新檢查體力與冷卻，避免同時送出兩次 /work 都領到報酬
+                user_info = user_config.setdefault(guild_id, {}).setdefault(user_id, {})
+                if "stamina" not in user_info:
+                    user_info["stamina"] = 20
+                if "max_stamina" not in user_info:
+                    user_info["max_stamina"] = 20
+                current_stamina = user_info["stamina"]
+                max_stamina = user_info["max_stamina"]
+                if current_stamina < stamina_cost:
+                    work_error = "stamina"
+                else:
+                    now = discord.utils.utcnow()
+                    last_cooldown_str = user_info.get("work_cooldown")
+                    if last_cooldown_str:
+                        try:
+                            cooldown_time = datetime.fromisoformat(last_cooldown_str)
+                            if cooldown_time.tzinfo is None:
+                                cooldown_time = cooldown_time.replace(tzinfo=now.tzinfo)
+                        except Exception:
+                            cooldown_time = None
+                        if cooldown_time and cooldown_time > now:
+                            work_error = "cooldown"
+                            cooldown_remaining = cooldown_time - now
 
-                # 扣除體力、更新冷卻時間 (全部在同一個鎖內，確保原子性)
-                user_info["stamina"] -= stamina_cost
-                user_info["work_cooldown"] = (now + timedelta(seconds=WORK_COOLDOWN_SECONDS)).isoformat()
-                
-                final_stamina = user_info["stamina"]
+                if work_error is None:
+                    balance = self.data_manager.balance
+                    balance.setdefault(guild_id, {}).setdefault(user_id, 0.0)
+                    old_balance = balance[guild_id][user_id]
+                    balance[guild_id][user_id] += reward
+                    new_balance = balance[guild_id][user_id]
+
+                    # 扣除體力、更新冷卻時間 (全部在同一個鎖內，確保原子性)
+                    user_info["stamina"] -= stamina_cost
+                    user_info["work_cooldown"] = (now + timedelta(seconds=WORK_COOLDOWN_SECONDS)).isoformat()
+
+                    final_stamina = user_info["stamina"]
+
+            if work_error == "stamina":
+                await ctx.respond(
+                    embed=discord.Embed(
+                        title="🌸 體力不足！",
+                        description=(
+                            f"幽幽子：你的體力只剩下 **{current_stamina}/{max_stamina}**，\n"
+                            f"但從事「{job_name}」需要消耗 **{stamina_cost}** 點體力！\n\n"
+                            "快去 `/shop` 買點好吃的，或者從 `/backpack` 吃點東西恢復體力吧～"
+                        ),
+                        color=discord.Color.red()
+                    ).set_footer(text="幽幽子：亡魂要適時補充體力～"),
+                    ephemeral=True
+                )
+                return
+            if work_error == "cooldown":
+                minutes, seconds = divmod(int(cooldown_remaining.total_seconds()), 60)
+                await ctx.respond(
+                    embed=discord.Embed(
+                        title="🌸 工作冷卻中",
+                        description=f"幽幽子：你還需等待 {minutes} 分鐘 {seconds} 秒才能再次工作！",
+                        color=discord.Color.orange()
+                    ).set_footer(text=f"職業：{job_name}"),
+                    ephemeral=False
+                )
+                return
 
             # [Debug 修復] 鎖釋放後，統一呼叫 save_all_async 保存所有數據
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("工作獎勵保存失敗 guild=%s user=%s", guild_id, user_id)
+                await ctx.followup.send("⚠️ 資料保存失敗，這次工作獎勵可能無法保留，請通知管理員～", ephemeral=True)
+                return
             
             logger.info(
                 f"💼 用戶 {user_id} 工作獲得 {reward} 幽靈幣，消耗 {stamina_cost} 體力"

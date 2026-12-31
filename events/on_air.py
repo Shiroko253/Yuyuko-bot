@@ -4,6 +4,7 @@ import aiohttp
 import discord
 from discord.ext import commands, tasks
 from datetime import datetime, timezone, timedelta, time
+from utils.aiohttp_cleanup import close_client_session, schedule_close_session
 
 logger = logging.getLogger("SakuraBot.events.on_air")
 LOCAL_TIMEZONE = timezone(timedelta(hours=8))
@@ -80,8 +81,11 @@ class AirQualityMonitor(commands.Cog):
 
     def cog_unload(self):
         self.check_air.cancel()
-        if self.session and not self.session.closed:
-            self.bot.loop.create_task(self.session.close())
+        schedule_close_session(self.session, getattr(self.bot, "loop", None))
+
+    async def close_http_session(self):
+        await close_client_session(self.session)
+        self.session = None
 
     async def get_session(self):
         if self.session is None or self.session.closed:
@@ -107,7 +111,7 @@ class AirQualityMonitor(commands.Cog):
         url = f"https://api.waqi.info/feed/{slug}/?token={WAQI_TOKEN}"
         try:
             session = await self.get_session()
-            async with session.get(url, timeout=15) as resp:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     return None
                 data = await resp.json()
@@ -154,7 +158,7 @@ class AirQualityMonitor(commands.Cog):
                 f"?coordinates={round(float(lat), 4)},{round(float(lon), 4)}"
                 "&radius=25000&limit=5"
             )
-            async with session.get(loc_url, headers=headers, timeout=15) as resp:
+            async with session.get(loc_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     return None
                 loc_data = await resp.json()
@@ -173,7 +177,7 @@ class AirQualityMonitor(commands.Cog):
                     sensor_param[sid] = str(param).lower()
 
             latest_url = f"https://api.openaq.org/v3/locations/{loc_id}/latest"
-            async with session.get(latest_url, headers=headers, timeout=15) as resp:
+            async with session.get(latest_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     return None
                 latest_data = await resp.json()
@@ -229,7 +233,7 @@ class AirQualityMonitor(commands.Cog):
         )
         try:
             session = await self.get_session()
-            async with session.get(url, timeout=15) as resp:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     return None
                 data = await resp.json()
@@ -301,8 +305,11 @@ class AirQualityMonitor(commands.Cog):
             }
         return await self.fetch_omaq(city_name, lat, lon)
 
-    async def _do_check_air(self):
-        logger.info("🌸 空氣品質整點推播開始...")
+    async def _do_check_air(self, send_message: bool = True):
+        if send_message:
+            logger.info("🌸 空氣品質整點推播開始...")
+        else:
+            logger.info("🌸 空氣品質啟動本地預抓（不發送訊息）...")
         changed = False
 
         for guild_id, conf in list(self.data_manager.guild_config.items()):
@@ -310,7 +317,11 @@ class AirQualityMonitor(commands.Cog):
             if not air_conf or not air_conf.get("channel_id"):
                 continue
 
-            channel_id = int(air_conf["channel_id"])
+            try:
+                channel_id = int(air_conf["channel_id"])
+            except (TypeError, ValueError):
+                logger.error(f"空氣頻道 ID 無效: {air_conf.get('channel_id')}")
+                continue
             country = air_conf.get("country")
             city = air_conf.get("city")
             cities = self.data_manager.resolve_cities(country, city)
@@ -330,6 +341,11 @@ class AirQualityMonitor(commands.Cog):
             if not results:
                 continue
 
+            if not send_message:
+                summary = ", ".join(f"{r['city']} AQI {r['aqi']}" for r in results)
+                logger.info(f"🌸 空氣啟動預抓完成（Guild {guild_id}）：{summary}")
+                continue
+
             max_aqi = max(r["aqi"] for r in results)
             _, _, color = get_aqi_info(max_aqi)
             scope = f"{region_label}" + (f" / {city}" if city else "（重點城市）")
@@ -340,7 +356,7 @@ class AirQualityMonitor(commands.Cog):
                 color=color,
                 timestamp=datetime.now(LOCAL_TIMEZONE),
             )
-            for item in results:
+            for item in results[:25]:
                 level, advice, _ = get_aqi_info(item["aqi"])
                 embed.add_field(
                     name=f"📍 {item['city']}",
@@ -375,15 +391,14 @@ class AirQualityMonitor(commands.Cog):
 
     @tasks.loop(time=HOURLY_TIMES)
     async def check_air(self):
-        await self._do_check_air()
+        await self._do_check_air(send_message=True)
 
     @check_air.before_loop
     async def before_check_air(self):
         await self.bot.wait_until_ready()
         if not self._startup_done:
             self._startup_done = True
-            logger.info("🌸 空氣：啟動首次推播...")
-            await self._do_check_air()
+            await self._do_check_air(send_message=False)
 
 
 def setup(bot: discord.Bot):

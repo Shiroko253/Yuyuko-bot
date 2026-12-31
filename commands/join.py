@@ -1,19 +1,19 @@
 import discord
 from discord.ext import commands
 
+
 class Join(commands.Cog):
     def __init__(self, bot: discord.Bot):
         self.bot = bot
 
-    @commands.slash_command(name="join", description="暫時無法使用該指令")
+    @discord.slash_command(name="join", description="🌸 叫幽幽子進入你所在的語音頻道～")
     async def join(self, ctx: discord.ApplicationContext):
-        embed = discord.Embed(
-            title="🚧 指令維護中",
-            description="很抱歉暫時無法使用該指令，目前還在製作和維護中，請稍後等待。",
-            color=discord.Color.red()
-        )
-        embed.set_footer(text="很抱歉無法使用")
-        await ctx.respond(embed=embed, ephemeral=True)
+        music = self.bot.get_cog("Music")
+        if music is None:
+            await ctx.respond("🌸 留聲機還沒準備好，請稍後再試～", ephemeral=True)
+            return
+        await music.join_voice(ctx)
+
 
 def setup(bot: discord.Bot):
     bot.add_cog(Join(bot))

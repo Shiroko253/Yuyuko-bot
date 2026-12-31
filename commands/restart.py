@@ -1,5 +1,4 @@
 import os
-import sys
 import logging
 import asyncio
 import aiohttp
@@ -7,7 +6,16 @@ from datetime import datetime, timezone
 import discord
 from discord.ext import commands
 
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
 RESTART_WEBHOOK_URL = os.getenv("RESTART_WEBHOOK_URL")
 
 logger = logging.getLogger("SakuraBot.Restart")
@@ -36,6 +44,7 @@ async def send_webhook_message(bot: discord.Bot, content: str, color: discord.Co
             webhook = discord.Webhook.from_url(RESTART_WEBHOOK_URL, session=temp_session)
             await webhook.send(embed=embed)
             logger.info("透過臨時通道向冥界傳遞重啟訊息")
+        await asyncio.sleep(0.25)
     except Exception as e:
         logger.error(f"向冥界傳遞訊息時發生異常: {e}", exc_info=True)
 
@@ -97,20 +106,14 @@ class RestartCog(commands.Cog):
             await self.bot.data_manager.save_all_async()
             logger.info("所有冥界記憶已封存完畢")
 
-            await asyncio.sleep(2)
+            await asyncio.sleep(1)
 
-            # 3. [Debug 修復 #1] 關鍵！優雅關閉 Bot，斷開 Gateway 連線
-            # 如果直接 os.execv，Gateway 會被強制切斷，導致 Discord 顯示 Bot 異常離線
+            # 3. 先標記重啟，再優雅關閉 Bot。進程替換改在 main.py 的 bot.run() 返回後執行，
+            # 避免 close() 之後的 sleep 讓事件循環結束並取消 /restart 任務。
             logger.info("正在優雅關閉 Gateway 連線...")
+            self.bot._should_restart = True
             await self.bot.close()
-            
             logger.info("幽幽子即將重生，靈魂歸於寂靜後再度甦醒")
-            
-            # 4. 執行進程替換 (重啟)
-            # 注意：os.execv 在 Linux/Docker 下表現完美。
-            # 如果您是在 Windows 本地運行，os.execv 可能會報錯。
-            # Windows 用戶建議改用 subprocess.Popen 啟動新進程，然後 os._exit(0)。
-            os.execv(sys.executable, [sys.executable] + sys.argv)
 
         except Exception as e:
             logger.error(f"重啟術式施展失敗: {e}", exc_info=True)

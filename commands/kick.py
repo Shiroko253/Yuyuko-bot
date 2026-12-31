@@ -33,6 +33,9 @@ class Kick(commands.Cog):
         ),
     ):
         """幽幽子輕撫櫻花，放逐不守規矩的靈魂"""
+        if not ctx.guild:
+            await ctx.respond("踢出只能在伺服器裡使用哦～", ephemeral=True)
+            return
 
         # [Debug 修復 #2] 移除了 isinstance(member, discord.Member) 檢查
         # 原因：在 Slash Command 中，如果參數定義為 discord.Member，Pycord 的參數解析器
@@ -82,6 +85,18 @@ class Kick(commands.Cog):
                     description="幽幽子的靈魂未被賦予放逐之力～\n請授予我『踢出成員』權限，讓我能守護花園的秩序。",
                     color=discord.Color.gold(),
                     footer="解除封印，恢復冥界秩序"
+                ),
+                ephemeral=True
+            )
+            return
+
+        if ctx.author.id != ctx.guild.owner_id and ctx.author.top_role <= member.top_role:
+            await ctx.respond(
+                embed=self._create_embed(
+                    title="🌸 無法放逐更高階的靈魂",
+                    description=f"目標靈魂 **{member.mention}** 的階級不低於你，無法放逐～",
+                    color=discord.Color.gold(),
+                    footer="尊重階級秩序"
                 ),
                 ephemeral=True
             )

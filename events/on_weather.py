@@ -4,6 +4,7 @@ import aiohttp
 import discord
 from discord.ext import commands, tasks
 from datetime import datetime, timezone, timedelta, time
+from utils.aiohttp_cleanup import close_client_session, schedule_close_session
 
 logger = logging.getLogger("SakuraBot.events.on_weather")
 LOCAL_TIMEZONE = timezone(timedelta(hours=8))
@@ -79,8 +80,11 @@ class WeatherMonitor(commands.Cog):
 
     def cog_unload(self):
         self.weather_task.cancel()
-        if self.session and not self.session.closed:
-            self.bot.loop.create_task(self.session.close())
+        schedule_close_session(self.session, getattr(self.bot, "loop", None))
+
+    async def close_http_session(self):
+        await close_client_session(self.session)
+        self.session = None
 
     async def get_session(self):
         if self.session is None or self.session.closed:
@@ -122,7 +126,7 @@ class WeatherMonitor(commands.Cog):
         )
         try:
             session = await self.get_session()
-            async with session.get(url, timeout=15) as resp:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
                     text = await resp.text()
                     logger.warning(
@@ -186,8 +190,11 @@ class WeatherMonitor(commands.Cog):
             logger.error(f"WeatherAPI 取得 {city} 失敗: {e}")
             return None
 
-    async def _do_weather_task(self):
-        logger.info("🌸 天氣整點推播開始（WeatherAPI）...")
+    async def _do_weather_task(self, send_message: bool = True):
+        if send_message:
+            logger.info("🌸 天氣整點推播開始（WeatherAPI）...")
+        else:
+            logger.info("🌸 天氣啟動本地預抓（不發送訊息）...")
         if not WEATHER_API_KEY:
             logger.error("WEATHER_API_KEY 未設定，跳過")
             return
@@ -198,7 +205,11 @@ class WeatherMonitor(commands.Cog):
             if not w_conf or not w_conf.get("channel_id"):
                 continue
 
-            channel_id = int(w_conf["channel_id"])
+            try:
+                channel_id = int(w_conf["channel_id"])
+            except (TypeError, ValueError):
+                logger.error(f"天氣頻道 ID 無效: {w_conf.get('channel_id')}")
+                continue
             country = w_conf.get("country")
             city = w_conf.get("city")
             cities = self.data_manager.resolve_cities(country, city)
@@ -218,6 +229,11 @@ class WeatherMonitor(commands.Cog):
             if not results:
                 continue
 
+            if not send_message:
+                summary = ", ".join(f"{r['city']} {r.get('temp')}°C" for r in results)
+                logger.info(f"🌸 天氣啟動預抓完成（Guild {guild_id}）：{summary}")
+                continue
+
             scope = f"{region_label}" + (f" / {city}" if city else "（重點城市）")
             embed = discord.Embed(
                 title="🌤️ 天氣報告",
@@ -226,7 +242,7 @@ class WeatherMonitor(commands.Cog):
                 timestamp=datetime.now(LOCAL_TIMEZONE),
             )
 
-            for item in results:
+            for item in results[:25]:
                 rain = item.get("rain_prob")
                 rain_text = f"{rain}%" if rain is not None else "—"
                 precip = item.get("precip")
@@ -279,15 +295,14 @@ class WeatherMonitor(commands.Cog):
 
     @tasks.loop(time=HOURLY_TIMES)
     async def weather_task(self):
-        await self._do_weather_task()
+        await self._do_weather_task(send_message=True)
 
     @weather_task.before_loop
     async def before_weather_task(self):
         await self.bot.wait_until_ready()
         if not self._startup_done:
             self._startup_done = True
-            logger.info("🌸 天氣：啟動首次推播...")
-            await self._do_weather_task()
+            await self._do_weather_task(send_message=False)
 
 
 def setup(bot: discord.Bot):

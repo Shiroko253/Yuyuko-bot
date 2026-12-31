@@ -47,6 +47,10 @@ class Tax(commands.Cog):
             if not await self.data_manager.check_economy_enabled(ctx, "tax"):
                 return
 
+            if not ctx.guild:
+                await ctx.respond("徵稅只能在伺服器裡使用哦～", ephemeral=True)
+                return
+
             guild_id = str(ctx.guild.id)
             user_id  = str(ctx.author.id)
 
@@ -122,7 +126,10 @@ class Tax(commands.Cog):
                 return
 
             # [Debug 修復 #3] 鎖釋放後，統一呼叫一次 save_all_async 保存所有經濟數據 (包含 balance 和 server_vault)
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("tax 保存失敗")
+                await ctx.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                return
 
             # 鎖外 fetch_user，取得顯示名稱 (避免阻塞 Event Loop)
             display_names = {}

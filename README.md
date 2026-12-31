@@ -51,6 +51,40 @@ Want to dive deep into Yuyuko Bot's systems? Check out our official documentatio
 ---
 
 
+## 🔑 Setup / `.env`
+
+Copy `.env.example` to `.env` and fill in at least:
+
+```env
+BOT_TOKEN=your_discord_bot_token
+GROQ_API_KEY=your_groq_api_key
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_FALLBACK_MODELS=openai/gpt-oss-20b,qwen/qwen3.8-27b
+GROQ_BASE_URL=https://api.groq.com/openai/v1
+```
+
+Optional extras:
+- `GROQ_API_KEYS` — comma-separated Groq keys; the bot rotates them on HTTP 429
+- `GROQ_MAX_TOKENS` — completion cap, default `400`
+- `API_URL` — alternate override for the OpenAI-compatible base URL
+- Legacy `CHATANYWHERE_API` / `CHATANYWHERE_API2` are still read if no Groq key is set, but the default backend is now Groq
+
+The AI chat path uses Groq's OpenAI-compatible API, keeps conversation history short for the free-tier 8K TPM budget, and falls back across keys/models when rate-limited.
+
+### Voice music host setup
+
+Song playback needs FFmpeg and libopus on the host, plus the Python packages already listed in `requirements.txt` (`PyNaCl`, `yt-dlp`). On Debian/Ubuntu:
+
+```bash
+sudo apt update
+sudo apt install -y ffmpeg libopus0
+python3 -m pip install -r requirements.txt
+```
+
+`ffmpeg` must be on `PATH`. The bot loads `libopus.so.0` when the music cog starts.
+
+---
+
 ## 💤 Current Status & Architecture
 
 Yuyuko Bot is currently **fully modularized (Cogs)** and powered by an **enterprise-grade data architecture**.  
@@ -131,6 +165,25 @@ If you are a developer, here is what keeps her soul intact:
 | `/fish_back` | Show your catch (Sorted by rarity) | `/fish_back` |
 | `/fish_shop` | Sell the trash... I mean, treasure | `/fish_shop` |
 | `/fish_rates` | Check the exact fishing odds | `/fish_rates` |
+
+### 🎶 Voice music
+
+Join a voice channel first. `/play` can also pull Yuyuko in if she is not connected yet.
+
+| Command | Description | Usage |
+| :--- | :--- | :--- |
+| `/join` | Join your current voice channel | `/join` |
+| `/leave` | Stop, clear the queue, and disconnect | `/leave` |
+| `/play` | Search SoundCloud by song name or play a SoundCloud link | `/play 歌名` |
+| `/skip` | Skip the current song | `/skip` |
+| `/stop` | Stop and clear the queue, stay connected | `/stop` |
+| `/queue` | Show the upcoming songs | `/queue` |
+| `/nowplaying` | Show the current song | `/nowplaying` |
+| `/pause` | Pause playback | `/pause` |
+| `/resume` | Resume playback | `/resume` |
+| `/volume` | Set volume from 0 to 100 | `/volume 40` |
+
+Yuyuko disconnects after about 3 minutes with nothing playing, or when no listeners remain in the channel.
 
 ### 🎲 Gambling (Risk it for snacks)
 

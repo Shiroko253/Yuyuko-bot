@@ -9,8 +9,10 @@
         "伐木工": { "min": 2400, "max": 26000, "stamina_cost": 4 },
         "礦工": { "min": 2400, "max": 25000, "stamina_cost": 5 },
         "消防員": { "min": 5500, "max": 550000, "stamina_cost": 6 },
+        "漁夫": { "min": 3000, "max": 15000, "stamina_cost": 3 },
         "IT程序員": { "min": 5600, "max": 8000000, "stamina_cost": 8 },
-        "賭徒": { "min": 0, "max": 0, "stamina_cost": 0 }
+        "賭徒": { "min": 0, "max": 0, "stamina_cost": 0 },
+        "釣魚佬": { "min": 0, "max": 0, "stamina_cost": 0 }
     },
     "fish": [
         {
@@ -564,12 +566,6 @@
           "rarity": "uncommon",
           "min_size": "0.7",
           "max_size": "1.3"
-        },
-        {
-          "name": "銀線鯧",
-          "rarity": "uncommon",
-          "min_size": "0.6",
-          "max_size": "1.1"
         },
         {
           "name": "銀線鯧",

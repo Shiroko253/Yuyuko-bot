@@ -13,6 +13,7 @@ logger = logging.getLogger("SakuraBot.Shop")
 
 SHOP_COLOR     = discord.Color.from_rgb(255, 182, 193)
 ITEMS_PER_PAGE = 5
+MAX_QUANTITY   = 999
 
 def calc_total_price(price: float, tax_percent: float) -> float:
     return round(price + price * (tax_percent / 100), 2)
@@ -36,6 +37,9 @@ class Shop(commands.Cog):
             return
         
         if not await self.data_manager.check_economy_enabled(ctx, "shop"):
+            return
+        if not ctx.guild:
+            await ctx.respond("商店只能在伺服器裡使用哦～", ephemeral=True)
             return
 
         try:
@@ -183,6 +187,9 @@ class BuyModal(Modal):
                 item_number = int(self.children[0].value.strip())
                 quantity = int(self.children[1].value.strip())
                 if quantity <= 0: raise ValueError
+                if quantity > MAX_QUANTITY:
+                    await interaction.response.send_message(embed=discord.Embed(title="❌ 數量太多", description=f"一次最多只能購買 **{MAX_QUANTITY}** 個哦!", color=discord.Color.red()), ephemeral=True)
+                    return
             except ValueError:
                 await interaction.response.send_message(embed=discord.Embed(title="❌ 格式錯誤", description="請輸入有效的數字!", color=discord.Color.red()), ephemeral=True)
                 return
@@ -238,6 +245,7 @@ class ConfirmBuyView(View):
         super().__init__(timeout=60)
         self.ctx, self.item, self.quantity, self.total_price = ctx, item, quantity, total_price
         self.data_manager, self.cog, self.guild_id, self.user_id = data_manager, cog, guild_id, user_id
+        self._handled = False
 
     async def on_timeout(self):
         for item in self.children: item.disabled = True
@@ -249,34 +257,60 @@ class ConfirmBuyView(View):
             await interaction.response.send_message("這不是你的購買確認哦!", ephemeral=True)
             return
 
+        if self._handled:
+            await interaction.response.send_message("這筆購買已經處理過了哦!", ephemeral=True)
+            return
+        self._handled = True
+
+        if not await self.cog.data_manager.check_economy_enabled(interaction, "shop"):
+            self._handled = False
+            return
         # [Debug 修復 #1] 加入在線備份攔截
         if not await self.cog.data_manager.check_backup_status(interaction, "shop_confirm"):
+            self._handled = False
             return
 
         await interaction.response.defer()
 
         # 鎖內純記憶體操作
+        insufficient = False
         async with self.data_manager.balance_lock:
             balance = self.data_manager.balance
             balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
             user_balance = balance[self.guild_id][self.user_id]
 
             if user_balance < self.total_price:
-                await interaction.followup.send("❌ 餘額不足，購買失敗!", ephemeral=True)
-                return
+                insufficient = True
+            else:
+                balance[self.guild_id][self.user_id] -= self.total_price
+                new_balance = balance[self.guild_id][self.user_id]
 
-            balance[self.guild_id][self.user_id] -= self.total_price
-            new_balance = balance[self.guild_id][self.user_id]
+                user_config = self.data_manager.user_config
+                user_config.setdefault(self.guild_id, {}).setdefault(
+                    self.user_id, {"stamina": 20, "max_stamina": 20, "backpack": []}
+                )
+                backpack = user_config[self.guild_id][self.user_id].setdefault("backpack", [])
+                item_name = self.item.get("name", "未知物品")
+                for _ in range(self.quantity):
+                    backpack.append({"name": item_name})
+
+        if insufficient:
+            self._handled = False
+            await interaction.followup.send("❌ 餘額不足，購買失敗!", ephemeral=True)
+            return
 
         # 鎖外保存
-        await self.data_manager.save_all_async()
+        if await self.data_manager.save_all_async() is False:
+            logger.critical("商店購買保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+            await interaction.followup.send("⚠️ 資料保存失敗，這次購買可能無法保留，請通知管理員～", ephemeral=True)
+            return
 
         # 非同步記錄交易
         await self._record_transaction()
 
         success_embed = discord.Embed(
             title="🎉 購買成功!",
-            description=f"你成功購買了 **{self.quantity}** 個 **{self.item.get('name')}**!\n要放入背包還是直接食用呢?",
+            description=f"你成功購買了 **{self.quantity}** 個 **{self.item.get('name')}**，已放入背包!\n要現在食用還是先留著呢?",
             color=discord.Color.from_rgb(144, 238, 144)
         )
         success_embed.add_field(name="💰 交易詳情", value=f"```yaml\n花費: {self.total_price:,}\n剩餘: {new_balance:,}\n```", inline=False)
@@ -286,21 +320,22 @@ class ConfirmBuyView(View):
         await interaction.followup.send(embed=success_embed, view=view, ephemeral=True)
 
         for item in self.children: item.disabled = True
+        self.stop()
+        try:
+            # 把確認訊息上的按鈕實際停用，避免再次點擊
+            await interaction.edit_original_response(view=self)
+        except Exception:
+            pass
         logger.info(f"💰 {interaction.user.name} 購買了 {self.quantity} 個 {self.item.get('name')}")
 
     async def _record_transaction(self):
         """非同步記錄交易"""
-        path = os.path.join(self.data_manager.economy_dir, "transactions.json")
-        try:
-            transactions = await asyncio.to_thread(self.data_manager._load_json, path, {})
-            transactions.setdefault(self.guild_id, []).append({
-                "user_id": self.user_id, "amount": -self.total_price,
-                "type": "shop_purchase", "item": self.item.get("name"),
-                "quantity": self.quantity, "timestamp": datetime.now(ZoneInfo("Asia/Taipei")).isoformat()
-            })
-            await asyncio.to_thread(self.data_manager._save_json, path, transactions)
-        except Exception as e:
-            logger.error(f"❌ 交易記錄失敗: {e}")
+        from utils.transactions import append_transaction
+        await append_transaction(self.data_manager, self.guild_id, {
+            "user_id": self.user_id, "amount": -self.total_price,
+            "type": "shop_purchase", "item": self.item.get("name"),
+            "quantity": self.quantity, "timestamp": datetime.now(ZoneInfo("Asia/Taipei")).isoformat()
+        })
 
     @discord.ui.button(label="取消", style=discord.ButtonStyle.red, emoji="❌")
     async def cancel(self, button, interaction):
@@ -319,6 +354,7 @@ class UseOrBackpackView(View):
         super().__init__(timeout=60)
         self.item, self.quantity, self.cog = item, quantity, cog
         self.guild_id, self.user_id = guild_id, user_id  # [Debug 修復 #6] 接收並保存 ID
+        self._handled = False
 
     async def on_timeout(self):
         for item in self.children: item.disabled = True
@@ -326,51 +362,87 @@ class UseOrBackpackView(View):
 
     @discord.ui.button(label="直接食用", style=discord.ButtonStyle.primary, emoji="🍡")
     async def eat(self, button, interaction):
-        # [Debug 修復 #4] 向下相容 Stamina
-        stamina = self.item.get("Stamina", self.item.get("MP", 0)) * self.quantity
+        if interaction.user.id != int(self.user_id):
+            await interaction.response.send_message("這不是你的購買哦!", ephemeral=True)
+            return
+
+        if self._handled:
+            await interaction.response.send_message("這次購買已經處理過了哦!", ephemeral=True)
+            return
+        self._handled = True
+
+        if not await self.cog.data_manager.check_economy_enabled(interaction, "shop"):
+            self._handled = False
+            return
+        if not await self.cog.data_manager.check_backup_status(interaction, "shop_eat"):
+            self._handled = False
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        stamina_gain = self.item.get("Stamina", self.item.get("MP", 0)) * self.quantity
+        item_name = self.item.get("name", "未知物品")
+
+        shortage = False
+        async with self.cog.data_manager.balance_lock:
+            user_config = self.cog.data_manager.user_config
+            user_data = user_config.setdefault(self.guild_id, {}).setdefault(
+                self.user_id, {"stamina": 20, "max_stamina": 20, "backpack": []}
+            )
+            backpack = user_data.setdefault("backpack", [])
+            # 先收集所有符合的索引並確認數量足夠，再由後往前移除，數量不足時不消耗任何供品
+            matching = [i for i, item in enumerate(backpack) if isinstance(item, dict) and item.get("name") == item_name]
+            if len(matching) < self.quantity:
+                shortage = True
+            else:
+                for i in sorted(matching[:self.quantity], reverse=True):
+                    backpack.pop(i)
+
+                old_stamina = user_data.get("stamina", 20)
+                max_stamina = user_data.get("max_stamina", 20)
+                new_stamina = min(max_stamina, old_stamina + stamina_gain)
+                user_data["stamina"] = new_stamina
+                actual = new_stamina - old_stamina
+
+        if shortage:
+            self._handled = False
+            await interaction.followup.send("❌ 背包裡的供品數量不足，無法食用!", ephemeral=True)
+            return
+
+        if await self.cog.data_manager.save_all_async() is False:
+            logger.critical("shop 直接食用保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+            await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+            return
         embed = discord.Embed(
             title="🍡 享用美味!",
-            description=f"你食用了 **{self.quantity}** 個 **{self.item.get('name')}**，\n恢復了 **{stamina}** 點體力!\n\n櫻花樹下的美食，果然是最棒的～",
+            description=(
+                f"你食用了 **{self.quantity}** 個 **{item_name}**，\n"
+                f"體力恢復了 **{actual}** 點！（{old_stamina}/{max_stamina} → {new_stamina}/{max_stamina}）\n\n"
+                "櫻花樹下的美食，果然是最棒的～"
+            ),
             color=discord.Color.from_rgb(144, 238, 144)
         )
         embed.set_footer(text="美味無比 · 幽幽子")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-        for item in self.children: item.disabled = True
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        for item in self.children:
+            item.disabled = True
         self.stop()
 
-    @discord.ui.button(label="放入背包", style=discord.ButtonStyle.secondary, emoji="🎒")
+    @discord.ui.button(label="留在背包", style=discord.ButtonStyle.secondary, emoji="🎒")
     async def backpack(self, button, interaction):
-        # [Debug 修復 #6] 實作真正的背包寫入邏輯！
-        await interaction.response.defer(ephemeral=True)
-        
-        try:
-            user_config = self.cog.data_manager.user_config
-            
-            # 確保數據結構存在
-            user_config.setdefault(self.guild_id, {}).setdefault(self.user_id, {"stamina": 20, "max_stamina": 20, "backpack": []})
-            
-            # 將物品加入背包 (只記錄 name，與 backpack.py 的讀取邏輯一致)
-            item_record = {"name": self.item.get("name", "未知物品")}
-            user_config[self.guild_id][self.user_id]["backpack"].append(item_record)
-            
-            # 統一保存
-            await self.cog.data_manager.save_all_async()
-
-            embed = discord.Embed(
-                title="🎒 存入背包!",
-                description=f"供品已放入背包，等下再慢慢享用吧～\n記得不要放太久哦，不然會壞掉的!",
-                color=SHOP_COLOR
-            )
-            embed.set_footer(text="妥善保管 · 幽幽子")
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            
-            for item in self.children: item.disabled = True
-            self.stop()
-            logger.info(f"🎒 {interaction.user.name} 將 {self.quantity} 個 {self.item.get('name')} 放入背包")
-            
-        except Exception as e:
-            logger.error(f"❌ 放入背包失敗: {e}", exc_info=True)
-            await interaction.followup.send("❌ 放入背包時發生錯誤!", ephemeral=True)
+        if interaction.user.id != int(self.user_id):
+            await interaction.response.send_message("這不是你的購買哦!", ephemeral=True)
+            return
+        embed = discord.Embed(
+            title="🎒 已在背包!",
+            description="供品已放入背包，等下再慢慢享用吧～\n記得用 `/backpack` 打開背包哦!",
+            color=SHOP_COLOR
+        )
+        embed.set_footer(text="妥善保管 · 幽幽子")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        logger.info(f"🎒 {interaction.user.name} 將 {self.quantity} 個 {self.item.get('name')} 留在背包")
 
 
 def setup(bot: discord.Bot):

@@ -18,10 +18,136 @@ except ImportError:
 
 logger = logging.getLogger("SakuraBot.events.on_message")
 
-# [ChatAnywhere 專屬修復] 移除 /v1/ 避免新版 SDK 拼接後變成 /v1//v1/ 導致 404
-# 使用 .tech 域名通常比 .org 更穩定
-API_URL = 'https://api.chatanywhere.tech'
-AUTHOR_ID = int(os.getenv("AUTHOR_ID", 0))
+DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_GROQ_FALLBACK_MODELS = "openai/gpt-oss-20b,qwen/qwen3.8-27b"
+RATE_LIMIT_NOTICE = "幽幽子被頻繁呼喚，有點喘不過氣了呢～請稍等幾分鐘再試吧♪"
+MISSING_KEY_NOTICE = "伺服器金鑰未設定，請通知管理員在 `.env` 設置 `GROQ_API_KEY`。"
+
+# Groq 免費方案約 8K TPM，這裡把上下文壓在安全範圍內
+MAX_HISTORY_MESSAGES = 8
+MAX_HISTORY_CHARS = 1800
+MAX_SEARCH_CHARS = 900
+MAX_PROMPT_CHARS = 1200
+MAX_SYSTEM_CHARS = 1600
+
+
+def _safe_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        logger.warning(f"環境變數 {name} 不是有效整數，已回退為 {default}")
+        return default
+
+
+def _split_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    values = []
+    seen = set()
+    for part in str(raw).split(","):
+        item = part.strip()
+        if item and item not in seen:
+            seen.add(item)
+            values.append(item)
+    return values
+
+
+def resolve_api_base_url() -> str:
+    """優先使用 GROQ_BASE_URL / API_URL，否則走 Groq OpenAI 相容端點。"""
+    raw = os.getenv("GROQ_BASE_URL") or os.getenv("API_URL") or DEFAULT_GROQ_BASE_URL
+    return raw.strip().rstrip("/")
+
+
+def collect_api_keys() -> list[str]:
+    """收集 Groq 金鑰；若尚未遷移，仍接受舊的 ChatAnywhere 變數以免靜默失效。"""
+    keys: list[str] = []
+    seen = set()
+
+    def _add(raw: str | None) -> None:
+        for key in _split_csv(raw) if raw and "," in str(raw) else ([str(raw).strip()] if raw and str(raw).strip() else []):
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+
+    _add(os.getenv("GROQ_API_KEYS"))
+    _add(os.getenv("GROQ_API_KEY"))
+    if not keys:
+        legacy = []
+        for name in ("CHATANYWHERE_API", "CHATANYWHERE_API2", "OPENAI_API_KEY"):
+            value = os.getenv(name)
+            if value and value.strip():
+                legacy.append(name)
+                _add(value)
+        if legacy:
+            logger.warning(
+                "未找到 GROQ_API_KEY / GROQ_API_KEYS，已暫時沿用舊環境變數 %s。"
+                "目前預設端點已改為 Groq，請改用 Groq 金鑰以免呼叫失敗。",
+                ", ".join(legacy),
+            )
+    return keys
+
+
+def collect_models() -> list[str]:
+    primary = (os.getenv("GROQ_MODEL") or DEFAULT_GROQ_MODEL).strip()
+    fallbacks = _split_csv(os.getenv("GROQ_FALLBACK_MODELS") or DEFAULT_GROQ_FALLBACK_MODELS)
+    models = []
+    seen = set()
+    for model in [primary, *fallbacks]:
+        if model and model not in seen:
+            seen.add(model)
+            models.append(model)
+    return models
+
+
+def clip_text(text: str | None, limit: int) -> str:
+    value = (text or "").strip()
+    if len(value) <= limit:
+        return value
+    return value[: max(0, limit - 1)].rstrip() + "…"
+
+
+def cap_history_lines(rows: list[str], user_id: str) -> str:
+    """只保留最近幾則、並限制總字數，避免超出 Groq 免費方案 TPM。"""
+    selected = []
+    total = 0
+    for raw in rows[:MAX_HISTORY_MESSAGES]:
+        line = clip_text(f"{user_id}說: {raw}", 280)
+        if not line:
+            continue
+        if total + len(line) > MAX_HISTORY_CHARS:
+            break
+        selected.append(line)
+        total += len(line) + 1
+    return "\n".join(selected)
+
+
+def extract_completion_text(response) -> str:
+    """相容新舊 openai SDK，並避免 content 為 None 時崩潰。"""
+    try:
+        if hasattr(response, "choices"):
+            message = response.choices[0].message
+            content = getattr(message, "content", None)
+        else:
+            content = response["choices"][0]["message"].get("content")
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return ""
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        content = "".join(parts)
+    return (content or "").strip()
+
+
+AUTHOR_ID = _safe_int_env("AUTHOR_ID", 0)
+API_URL = resolve_api_base_url()
 
 # [相容性修復] 自動判斷 openai 套件版本
 IS_NEW_OPENAI = hasattr(openai, 'OpenAI')
@@ -31,11 +157,12 @@ if not IS_NEW_OPENAI:
 class OnMessage(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.api_keys = [
-            {"key": os.getenv('CHATANYWHERE_API'), "limit": 200, "remaining": 200},
-            {"key": os.getenv('CHATANYWHERE_API2'), "limit": 200, "remaining": 200}
-        ]
+        self.api_base_url = resolve_api_base_url()
+        self.models = collect_models()
+        self.api_keys = [{"key": key, "cooldown_until": 0.0} for key in collect_api_keys()]
         self.current_api_index = 0
+        self.current_model_index = 0
+        self.max_tokens = max(64, _safe_int_env("GROQ_MAX_TOKENS", 400))
 
         # ========== 搜尋相關設定 ==========
         self.tavily_api_key = os.getenv("TAVILY_API_KEY")
@@ -55,10 +182,15 @@ class OnMessage(commands.Cog):
             self._get_default_config()
         )
 
-        # 檢查 API KEY
-        for idx, api in enumerate(self.api_keys):
-            if not api["key"]:
-                logger.error(f"API {idx} 沒有設置金鑰，請設置 CHATANYWHERE_API 或 CHATANYWHERE_API2 環境變數")
+        if not self.api_keys:
+            logger.error("沒有可用的 AI 金鑰，請設置 GROQ_API_KEY 或 GROQ_API_KEYS")
+        else:
+            logger.info(
+                "AI 後端已切換為 Groq：base_url=%s models=%s keys=%s",
+                self.api_base_url,
+                ",".join(self.models),
+                len(self.api_keys),
+            )
 
         if not self.tavily_api_key:
             logger.warning("未設置 TAVILY_API_KEY，搜尋功能將無法使用")
@@ -300,11 +432,46 @@ class OnMessage(commands.Cog):
             logger.error(f"獲取背景資訊失敗: {e}")
             return None
 
+    def _available_key_indexes(self) -> list[int]:
+        now = time.time()
+        ready = [i for i, item in enumerate(self.api_keys) if item.get("cooldown_until", 0) <= now]
+        return ready or list(range(len(self.api_keys)))
+
+    def _mark_key_cooldown(self, index: int, seconds: float = 20.0) -> None:
+        if 0 <= index < len(self.api_keys):
+            self.api_keys[index]["cooldown_until"] = time.time() + seconds
+
+    def _call_chat_completion(self, api_key: str, model: str, messages: list[dict]) -> str:
+        if IS_NEW_OPENAI:
+            client = openai.OpenAI(
+                api_key=api_key,
+                base_url=self.api_base_url,
+                timeout=30.0,
+            )
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                max_tokens=self.max_tokens,
+                temperature=0.9,
+            )
+        else:
+            openai.api_base = self.api_base_url
+            openai.api_key = api_key
+            response = openai.ChatCompletion.create(
+                model=model,
+                messages=messages,
+                max_tokens=self.max_tokens,
+                temperature=0.9,
+            )
+        return extract_completion_text(response)
+
     def generate_response(self, prompt, user_id):
-        """生成 AI 回應 (自動相容 openai 新舊版本，針對 ChatAnywhere 優化 + 搜尋)"""
-        tried_all_apis = False
-        original_index = self.current_api_index
+        """生成 AI 回應（Groq OpenAI 相容 API + 搜尋 + 429 輪替）。"""
         db_path = self.bot.data_manager.db_path
+        prompt = clip_text(prompt, MAX_PROMPT_CHARS)
+
+        if not self.api_keys:
+            return MISSING_KEY_NOTICE
 
         # ========== 搜尋邏輯 ==========
         search_context = ""
@@ -313,148 +480,125 @@ class OnMessage(commands.Cog):
             if current_count < self.daily_search_limit:
                 search_result = self.search_with_tavily(prompt)
                 if search_result:
-                    search_context = search_result
+                    search_context = clip_text(search_result, MAX_SEARCH_CHARS)
                     self.increment_search_count(db_path)
                     logger.info(f"已使用搜尋額度：{current_count + 1}/{self.daily_search_limit}")
             else:
                 logger.info("今日搜尋額度已用完，跳過搜尋")
 
-        while True:
-            try:
-                api_info = self.api_keys[self.current_api_index]
-                api_key = api_info["key"]
+        with sqlite3.connect(db_path, check_same_thread=False) as conn:
+            c = conn.cursor()
+            c.execute("""
+                SELECT message FROM UserMessages
+                WHERE user_id = ?
+                ORDER BY created_at DESC LIMIT ?
+            """, (user_id, MAX_HISTORY_MESSAGES))
+            history_rows = [row[0] for row in c.fetchall() if row and row[0]]
+        context = cap_history_lines(history_rows, user_id)
 
-                if not api_key:
-                    logger.error(f"API {self.current_api_index} 沒有設置金鑰")
-                    return "伺服器金鑰未設定，請通知管理員設置環境變數。"
+        user_background_info = self.get_user_background_info("西行寺 幽幽子", db_path)
+        if not user_background_info:
+            updated_background_info = (
+                "我是西行寺幽幽子，白玉樓的主人，幽靈公主。"
+                "生前因擁有『操縱死亡的能力』，最終選擇自盡，被埋葬於西行妖之下，化為幽靈。"
+                "現在，我悠閒地管理著冥界，欣賞四季變換，品味美食，偶爾捉弄妖夢。"
+                "雖然我的話語總是輕飄飄的，但生與死的流轉，皆在我的掌握之中。"
+                "啊，還有，請不要吝嗇帶點好吃的來呢～"
+            )
+            with sqlite3.connect(db_path, check_same_thread=False) as conn:
+                c = conn.cursor()
+                c.execute("""
+                    INSERT OR REPLACE INTO BackgroundInfo (user_id, info)
+                    VALUES (?, ?)
+                """, ("西行寺 幽幽子", updated_background_info))
+                conn.commit()
+        else:
+            updated_background_info = user_background_info
 
-                # [ChatAnywhere 優化 #1] 本地額度預檢
-                if api_info["remaining"] <= 0:
-                    logger.warning(f"API {self.current_api_index} 本地記錄額度已用盡，切換下一個")
-                    self.current_api_index = (self.current_api_index + 1) % len(self.api_keys)
-                    if self.current_api_index == original_index:
-                        tried_all_apis = True
-                    if tried_all_apis:
-                        return "幽幽子今天吃太飽，所有 Key 都在午睡，等會兒再來吧～"
+        system_content = clip_text(
+            f"你現在是西行寺幽幽子，冥界的幽靈公主，背景資訊：{updated_background_info}",
+            MAX_SYSTEM_CHARS,
+        )
+        if search_context:
+            system_content += (
+                "\n\n以下是剛從現世查到的最新資訊，請用幽幽子輕飄飄、悠閒的語氣自然地引用這些資訊來回答。"
+                "不要直接說「根據搜尋結果」或「我查到了」，要像是你本來就知道一樣："
+                f"\n\n{search_context}"
+            )
+
+        messages = [
+            {"role": "system", "content": system_content},
+            {"role": "assistant", "content": f"已知對話歷史：\n{context or '（尚無歷史）'}"},
+            {"role": "user", "content": prompt},
+        ]
+
+        last_error_notice = "幽幽子現在有點懶洋洋的呢～等會兒再來吧♪"
+        rate_limited = False
+        models = self.models or [DEFAULT_GROQ_MODEL]
+        start_model = self.current_model_index % len(models)
+
+        for model_offset in range(len(models)):
+            model = models[(start_model + model_offset) % len(models)]
+            key_indexes = self._available_key_indexes()
+            start_key_pos = 0
+            if self.current_api_index in key_indexes:
+                start_key_pos = key_indexes.index(self.current_api_index)
+
+            for key_offset in range(len(key_indexes)):
+                key_index = key_indexes[(start_key_pos + key_offset) % len(key_indexes)]
+                api_key = self.api_keys[key_index]["key"]
+                try:
+                    content = self._call_chat_completion(api_key, model, messages)
+                    if content:
+                        self.current_api_index = key_index
+                        self.current_model_index = (start_model + model_offset) % len(models)
+                        return content
+                    logger.warning("Groq 模型 %s 回傳空內容，改試下一組金鑰/模型", model)
+                    last_error_notice = "幽幽子好像打了個瞌睡...再試一次吧♪"
+                except Exception as e:
+                    error_name = type(e).__name__
+                    status_code = getattr(e, "status_code", 0) or getattr(e, "status", 0) or 0
+                    error_text = str(e).lower()
+
+                    if error_name == "RateLimitError" or status_code == 429 or "rate limit" in error_text:
+                        rate_limited = True
+                        self._mark_key_cooldown(key_index)
+                        logger.warning(
+                            "Groq 429：key#%s model=%s，改試下一組金鑰或備援模型",
+                            key_index,
+                            model,
+                        )
+                        last_error_notice = RATE_LIMIT_NOTICE
+                        continue
+
+                    if error_name in ["APITimeoutError", "Timeout"]:
+                        logger.warning("Groq 請求超時：key#%s model=%s", key_index, model)
+                        last_error_notice = "冥界的訊號不太好呢...幽幽子聽不到你的聲音，等會兒再說吧♪"
+                        continue
+
+                    if error_name == "APIConnectionError":
+                        logger.error("Groq 連線失敗：%s", e)
+                        last_error_notice = "冥界的網路中斷了...幽幽子也無法聯繫到外面的世界呢。"
+                        continue
+
+                    if error_name in ["APIStatusError", "APIError"] and (status_code >= 500 or status_code == 0):
+                        logger.error("Groq 伺服器錯誤 (%s)：%s", status_code or "Unknown", e)
+                        last_error_notice = "冥界通往現世的橋樑似乎斷裂了 (伺服器波動)....幽幽子也過不去呢，請稍後再試♪"
+                        continue
+
+                    # 模型不存在或無權限時，改試下一個備援模型
+                    if status_code in (400, 404) or "model" in error_text:
+                        logger.error("Groq 模型 %s 無法使用：%s", model, e)
+                        last_error_notice = "幽幽子現在有點懶洋洋的呢～等會兒再來吧♪"
+                        break
+
+                    logger.error("Groq 未知錯誤 (%s): %s", error_name, e)
+                    last_error_notice = "幽幽子現在有點懶洋洋的呢～等會兒再來吧♪"
                     continue
 
-                # 獲取對話歷史與背景資訊 (同步 DB 操作)
-                with sqlite3.connect(db_path, check_same_thread=False) as conn:
-                    c = conn.cursor()
-                    c.execute("""
-                        SELECT message FROM UserMessages 
-                        WHERE user_id = ? OR user_id = 'system'
-                        ORDER BY created_at DESC LIMIT 20
-                    """, (user_id,))
-                    context = "\n".join([f"{user_id}說: {row[0]}" for row in c.fetchall()])
-
-                user_background_info = self.get_user_background_info("西行寺 幽幽子", db_path)
-                if not user_background_info:
-                    updated_background_info = (
-                        "我是西行寺幽幽子，白玉樓的主人，幽靈公主。"
-                        "生前因擁有『操縱死亡的能力』，最終選擇自盡，被埋葬於西行妖之下，化為幽靈。"
-                        "現在，我悠閒地管理著冥界，欣賞四季變換，品味美食，偶爾捉弄妖夢。"
-                        "雖然我的話語總是輕飄飄的，但生與死的流轉，皆在我的掌握之中。"
-                        "啊，還有，請不要吝嗇帶點好吃的來呢～"
-                    )
-                    with sqlite3.connect(db_path, check_same_thread=False) as conn:
-                        c = conn.cursor()
-                        c.execute("""
-                            INSERT OR REPLACE INTO BackgroundInfo (user_id, info) 
-                            VALUES (?, ?)
-                        """, ("西行寺 幽幽子", updated_background_info))
-                        conn.commit()
-                else:
-                    updated_background_info = user_background_info
-
-                # ========== 組 messages（加入搜尋結果）==========
-                system_content = f"你現在是西行寺幽幽子，冥界的幽靈公主，背景資訊：{updated_background_info}"
-
-                if search_context:
-                    system_content += (
-                        "\n\n以下是剛從現世查到的最新資訊，請用幽幽子輕飄飄、悠閒的語氣自然地引用這些資訊來回答。"
-                        "不要直接說「根據搜尋結果」或「我查到了」，要像是你本來就知道一樣："
-                        f"\n\n{search_context}"
-                    )
-
-                messages = [
-                    {"role": "system", "content": system_content},
-                    {"role": "assistant", "content": f"已知對話歷史：\n{context}"},
-                    {"role": "user", "content": prompt}
-                ]
-
-                # [相容性修復] 根據 openai 版本選擇不同的呼叫方式
-                if IS_NEW_OPENAI:
-                    client = openai.OpenAI(
-                        api_key=api_key,
-                        base_url=API_URL,
-                        timeout=15.0
-                    )
-                    response = client.chat.completions.create(
-                        model="gpt-5-nano",
-                        messages=messages,
-                        max_tokens=500,
-                        temperature=0.9
-                    )
-                    content = response.choices[0].message.content.strip()
-                else:
-                    openai.api_base = f"{API_URL}/v1"
-                    openai.api_key = api_key
-                    response = openai.ChatCompletion.create(
-                        model="gpt-3.5-turbo",
-                        messages=messages,
-                        max_tokens=500,
-                        temperature=0.9
-                    )
-                    content = response['choices'][0]['message']['content'].strip()
-
-                # 請求成功，本地額度 -1
-                api_info["remaining"] -= 1
-                return content
-
-            except Exception as e:
-                error_name = type(e).__name__
-                status_code = getattr(e, 'status_code', 0)
-
-                # 1. 處理 429 速率限制
-                if error_name == 'RateLimitError' or status_code == 429:
-                    logger.warning(f"API {self.current_api_index} 觸發速率限制 (429)，切換下一個 Key")
-                    self.api_keys[self.current_api_index]["remaining"] = 0
-                    self.current_api_index = (self.current_api_index + 1) % len(self.api_keys)
-                    if self.current_api_index == original_index:
-                        tried_all_apis = True
-                    if tried_all_apis:
-                        return "幽幽子被頻繁呼喚，有點喘不過氣了呢～請稍等幾分鐘再試吧♪"
-
-                # 2. 處理 5xx 伺服器錯誤
-                elif error_name in ['APIStatusError', 'APIError'] and (status_code >= 500 or status_code == 0):
-                    logger.error(f"API {self.current_api_index} 發生伺服器錯誤 ({status_code or 'Unknown'})，切換下一個 Key")
-                    self.current_api_index = (self.current_api_index + 1) % len(self.api_keys)
-                    if self.current_api_index == original_index:
-                        tried_all_apis = True
-                    if tried_all_apis:
-                        return "冥界通往現世的橋樑似乎斷裂了 (伺服器波動)....幽幽子也過不去呢，請稍後再試♪"
-
-                # 3. 處理超時
-                elif error_name in ['APITimeoutError', 'Timeout']:
-                    logger.warning(f"API {self.current_api_index} 請求超時 (Timeout)，切換下一個 Key")
-                    self.current_api_index = (self.current_api_index + 1) % len(self.api_keys)
-                    if self.current_api_index == original_index:
-                        tried_all_apis = True
-                    if tried_all_apis:
-                        return "冥界的訊號不太好呢...幽幽子聽不到你的聲音，等會兒再說吧♪"
-
-                # 4. 處理連線失敗
-                elif error_name == 'APIConnectionError':
-                    logger.error(f"API {self.current_api_index} 連線失敗 (ChatAnywhere 伺服器可能掛了)")
-                    return "冥界的網路中斷了...幽幽子也無法聯繫到外面的世界呢。"
-
-                # 5. 其他未知錯誤
-                else:
-                    logger.error(f"API {self.current_api_index} 發生未知錯誤 ({error_name}): {str(e)}")
-                    self.current_api_index = (self.current_api_index + 1) % len(self.api_keys)
-                    if self.current_api_index == original_index:
-                        return "幽幽子現在有點懶洋洋的呢～等會兒再來吧♪"
+        if rate_limited:
+            return RATE_LIMIT_NOTICE
+        return last_error_notice or RATE_LIMIT_NOTICE
 
     async def handle_complex_response(self, channel, responses):
         """處理複雜回應（多條訊息 + 延遲）"""
@@ -468,7 +612,7 @@ class OnMessage(commands.Cog):
         """主要訊息處理器"""
         self.bot.last_activity_time = time.time()
 
-        if message.author == self.bot.user or message.webhook_id:
+        if message.author.bot or message.webhook_id:
             return
 
         content = message.content
@@ -478,7 +622,7 @@ class OnMessage(commands.Cog):
 
         # --- AI 對話處理 ---
         is_reply_to_bot = False
-        is_mentioning_bot = self.bot.user.mention in content
+        is_mentioning_bot = self.bot.user is not None and self.bot.user in message.mentions
 
         if message.reference and message.reference.message_id:
             try:
@@ -499,7 +643,10 @@ class OnMessage(commands.Cog):
 
             try:
                 response = await asyncio.to_thread(self.generate_response, content, user_id)
-                await thinking_msg.edit(content=response)
+                reply_text = response or RATE_LIMIT_NOTICE
+                if len(reply_text) > 1990:
+                    reply_text = reply_text[:1989] + "…"
+                await thinking_msg.edit(content=reply_text)
             except Exception as e:
                 logger.exception(f"生成回應時發生錯誤: {e}")
                 await thinking_msg.edit(content="幽幽子好像打了個瞌睡...再試一次吧♪")
@@ -528,13 +675,15 @@ class OnMessage(commands.Cog):
 
         # --- JOJO 時停 ---
         jojo = self.easter_eggs.get("jojo_time_stop", {})
-        if jojo.get("trigger", "").lower() in content_lower:
+        jojo_trigger = str(jojo.get("trigger", "") or "").lower()
+        if jojo_trigger and jojo_trigger in content_lower:
             await self.handle_complex_response(channel, jojo.get("responses", []))
             return
 
         # --- 普奇神父（需刪除訊息）---
         pucci = self.easter_eggs.get("pucci_heaven", {})
-        if pucci.get("trigger", "").lower() in content_lower:
+        pucci_trigger = str(pucci.get("trigger", "") or "").lower()
+        if pucci_trigger and pucci_trigger in content_lower:
             if pucci.get("delete_trigger"):
                 try:
                     await message.delete()
@@ -565,7 +714,7 @@ class OnMessage(commands.Cog):
             await self.handle_black_hole_activate(message)
             return
 
-        if '釋放' in content:
+        if message.author.id in self.bot.data_manager.black_hole_users and '釋放' in content:
             await self.handle_black_hole_release(message)
             return
 
@@ -640,6 +789,7 @@ class OnMessage(commands.Cog):
             await message.channel.send("正在關閉...")
             await self.bot.data_manager.save_all_async()
             await self.bot.close()
+            await asyncio.sleep(0.25)
         else:
             await message.channel.send("你無權關閉我 >_<")
 
@@ -683,6 +833,8 @@ class OnMessage(commands.Cog):
             'content': message.content,
             'timestamp': message.created_at.isoformat()
         })
+        if len(dm_messages[user_id]) > 100:
+            dm_messages[user_id] = dm_messages[user_id][-100:]
         await self.bot.data_manager.save_all_async()
         logger.info(f"私訊記錄: {message.author} - {message.content}")
 
