@@ -87,7 +87,8 @@ class Credit(commands.Cog):
 
         # [Debug 修復] 鎖釋放後，統一呼叫 save_all_async
         if need_save:
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("信譽時間恢復保存失敗")
 
         return score
 
@@ -104,7 +105,8 @@ class Credit(commands.Cog):
             _clear_blacklist_if_recovered(self.data_manager, guild_id, user_id, old, new)
             logger.info(f"💳 還款恢復: {user_id} 信譽 {old}→{new}")
             
-        await self.data_manager.save_all_async()
+        if await self.data_manager.save_all_async() is False:
+            logger.critical("信譽還款恢復保存失敗 guild=%s user=%s", guild_id, user_id)
         return old, new
 
     # ──────────────────────────────────────────────────────
@@ -141,7 +143,8 @@ class Credit(commands.Cog):
             logger.info(f"💳 工作恢復: {user_id} 信譽 {old}→{new}")
 
         if need_save:
-            await self.data_manager.save_all_async()
+            if await self.data_manager.save_all_async() is False:
+                logger.critical("信譽工作恢復保存失敗 guild=%s user=%s", guild_id, user_id)
             
         return old, new, True
 

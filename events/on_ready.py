@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import os
 import time
 from datetime import datetime, timezone
 import discord
@@ -37,8 +39,21 @@ class SakuraAwakening(commands.Cog):
             logger.error(f"設置狀態失敗：{e}")
 
         # 資料檔損壞時，私訊通知主人一次（若寄送失敗，下次 on_ready 可重試）
-        try:
+        lock = getattr(self.bot, "_data_integrity_dm_lock", None)
+        if not isinstance(lock, asyncio.Lock):
+            lock = None
+        if lock is None:
+            lock = asyncio.Lock()
+            self.bot._data_integrity_dm_lock = lock
+        async with lock:
+          try:
             dm = self.bot.data_manager
+            _legacy_pvp_path = os.path.join(dm.economy_dir, "pvp_active_games.json")
+            if os.path.exists(_legacy_pvp_path) and os.path.abspath(_legacy_pvp_path) not in type(dm)._protected_json_files:
+                _legacy_pvp = type(dm)._load_json(_legacy_pvp_path)
+                if not isinstance(_legacy_pvp, dict):
+                    logger.critical("PVP 進行中紀錄 %s 格式非 dict，已保留副本並保護原檔", _legacy_pvp_path)
+                    type(dm)._protect_corrupt_json(_legacy_pvp_path)
             if dm.economy_data_corrupted() and not getattr(self.bot, "_data_integrity_dm_sent", False):
                 import os as _os
                 import main as _main
@@ -55,7 +70,7 @@ class SakuraAwakening(commands.Cog):
                             + "\n請用副本或備份修復原檔後重新啟動。"
                         )
                         self.bot._data_integrity_dm_sent = True
-        except Exception as e:
+          except Exception as e:
             logger.error(f"通知主人資料異常失敗：{e}")
 
         # 防止重複執行初始化邏輯（Discord 斷線重連會再次觸發 on_ready）

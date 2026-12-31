@@ -140,49 +140,58 @@ def clear_pvp_game(dm: Any, game_key: str, status: str = "settled") -> None:
 
 
 async def refund_ongoing_solo_games(dm: Any) -> int:
-    """Refund actual_bet of every solo blackjack game still marked ongoing, then mark it ended.
+    """Refund actual_bet of every solo blackjack game whose embedded record is still active.
 
-    If balance.json fails to save, the refund is rolled back in memory and the game stays ongoing,
-    so a later restart or /blackjack invocation can retry instead of losing the bet.
+    The refund and the removal of the record happen together in memory under
+    balance_lock and are written together in balance.json. If balance.json fails
+    to save, both are rolled back in memory so a later restart or /blackjack can retry.
     """
     if getattr(type(dm), "economy_data_corrupted", lambda: False)():
-        # 資料檔損壞時不退款也不改狀態，避免 blackjack.json 被寫成 ended 而餘額沒寫入
         logger.critical("經濟資料檔損壞，暫不退還未完成的單人 21 點賭注，修復並重新啟動後會再試")
         return 0
     refunded = 0
     undo = []
     async with dm.balance_lock:
-        data = getattr(dm, "blackjack_data", None) or {}
-        for gid, users in list(data.items()):
+        store = _get_solo_store(dm)
+        for gid, users in list(store.items()):
             if not isinstance(users, dict):
                 continue
-            for uid, gd in list(users.items()):
-                if not isinstance(gd, dict) or gd.get("game_status") != "ongoing":
+            for uid, rec in list(users.items()):
+                if not isinstance(rec, dict):
+                    users.pop(uid, None)
                     continue
                 try:
-                    amount = float(gd.get("actual_bet", gd.get("bet", 0)) or 0)
+                    amount = round(float(rec.get("actual_bet", 0) or 0), 2)
                 except (TypeError, ValueError):
                     amount = 0.0
                 dm.balance.setdefault(gid, {}).setdefault(uid, 0.0)
                 dm.balance[gid][uid] = round(float(dm.balance[gid][uid]) + amount, 2)
-                gd["game_status"] = "ended"
-                undo.append((gid, uid, gd, amount))
+                users.pop(uid, None)
+                gd = (getattr(dm, "blackjack_data", None) or {}).get(gid, {}).get(uid)
+                prev_status = None
+                if isinstance(gd, dict) and gd.get("game_status") == "ongoing":
+                    prev_status = "ongoing"
+                    gd["game_status"] = "ended"
+                undo.append((gid, uid, rec, amount, gd, prev_status))
                 refunded += 1
                 logger.info("退還未完成的單人 21 點賭注: guild=%s user=%s amount=%.2f", gid, uid, amount)
+            if not users:
+                store.pop(gid, None)
     if refunded:
         ok = await dm.save_all_async()
         balance_ok = _balance_save_succeeded(dm, ok)
         if not balance_ok:
             async with dm.balance_lock:
-                for gid, uid, gd, amount in undo:
+                store = _get_solo_store(dm)
+                for gid, uid, rec, amount, gd, prev_status in undo:
                     dm.balance[gid][uid] = round(float(dm.balance[gid][uid]) - amount, 2)
-                    gd["game_status"] = "ongoing"
-            logger.critical("單人 21 點退款保存失敗，已撤回記憶體中的退款並保留進行中狀態，等待下次重試")
-            # 把進行中狀態重新寫回 blackjack.json（若該檔可寫）
-            await dm.save_all_async()
+                    store.setdefault(gid, {})[uid] = rec
+                    if prev_status and isinstance(gd, dict):
+                        gd["game_status"] = prev_status
+            logger.critical("單人 21 點退款保存失敗，已撤回記憶體中的退款並保留進行中紀錄，等待下次重試")
             return 0
         if ok is False:
-            logger.critical("單人 21 點退款已寫入 balance.json，但其他資料檔保存失敗，不撤回餘額以避免重複退款")
+            logger.critical("單人 21 點退款已寫入 balance.json，但其他資料檔保存失敗，不撤回以避免重複退款")
     return refunded
 
 
@@ -313,3 +322,96 @@ async def refund_persisted_pvp_games(dm: Any) -> int:
         # Legacy file entries have been refunded and persisted into balance.json; clear legacy file
         await asyncio.to_thread(_write_pvp_state, dm, {})
     return refunded
+
+
+# ---------------------------------------------------------------------------
+# Solo blackjack active records
+# ---------------------------------------------------------------------------
+# Invariant: solo blackjack refund state lives in dm.solo_bj_active
+# ({guild_id: {user_id: {"actual_bet": float, "game_id": str}}}) and is embedded
+# in balance.json under the reserved key "_solo_bj_active", written by the same
+# fsync + os.replace as the balances. Every change to a balance and to the
+# matching solo record happens synchronously under dm.balance_lock.
+# On disk, a solo record exists iff the bet was deducted and the game has not
+# yet been paid out or refunded. blackjack.json keeps display/game details only
+# and never drives refunds (except the one-time legacy migration below).
+# "_solo_bj_migrated" records that legacy ongoing games from blackjack.json
+# were imported once.
+EMBEDDED_SOLO_KEY = "_solo_bj_active"
+SOLO_MIGRATED_KEY = "_solo_bj_migrated"
+
+
+def _get_solo_store(dm: Any) -> dict:
+    store = getattr(dm, "solo_bj_active", None)
+    if not isinstance(store, dict):
+        store = {}
+        setattr(dm, "solo_bj_active", store)
+    bal = getattr(dm, "balance", None)
+    if isinstance(bal, dict):
+        embedded = bal.pop(EMBEDDED_SOLO_KEY, None)
+        if isinstance(embedded, dict):
+            for gid, users in embedded.items():
+                if isinstance(users, dict):
+                    dst = store.setdefault(str(gid), {})
+                    for uid, rec in users.items():
+                        dst.setdefault(str(uid), rec)
+        if bal.pop(SOLO_MIGRATED_KEY, None):
+            setattr(dm, "solo_bj_migrated", True)
+    if not getattr(dm, "solo_bj_migrated", False):
+        _migrate_legacy_solo(dm, store)
+    return store
+
+
+def _migrate_legacy_solo(dm: Any, store: dict) -> None:
+    """One-time import of ongoing games from legacy blackjack.json."""
+    data = getattr(dm, "blackjack_data", None) or {}
+    if isinstance(data, dict):
+        for gid, users in data.items():
+            if not isinstance(users, dict):
+                continue
+            for uid, gd in users.items():
+                if not isinstance(gd, dict) or gd.get("game_status") != "ongoing":
+                    continue
+                dst = store.setdefault(str(gid), {})
+                if str(uid) in dst:
+                    continue
+                try:
+                    amount = float(gd.get("actual_bet", gd.get("bet", 0)) or 0)
+                except (TypeError, ValueError):
+                    amount = 0.0
+                dst[str(uid)] = {"actual_bet": amount, "game_id": gd.get("game_id")}
+                logger.info("遷移舊版進行中的單人 21 點紀錄: guild=%s user=%s amount=%.2f", gid, uid, amount)
+    setattr(dm, "solo_bj_migrated", True)
+
+
+def get_solo_record(dm: Any, guild_id: str, user_id: str):
+    rec = _get_solo_store(dm).get(str(guild_id), {}).get(str(user_id))
+    return rec if isinstance(rec, dict) else None
+
+
+def record_solo_game(dm: Any, guild_id: str, user_id: str, actual_bet: float, game_id: Any) -> None:
+    """Call under balance_lock right after deducting the bet."""
+    store = _get_solo_store(dm)
+    store.setdefault(str(guild_id), {})[str(user_id)] = {
+        "actual_bet": round(float(actual_bet), 2),
+        "game_id": game_id,
+    }
+
+
+def update_solo_bet(dm: Any, guild_id: str, user_id: str, actual_bet: float) -> None:
+    """Call under balance_lock when double down deducts an extra bet."""
+    rec = get_solo_record(dm, guild_id, user_id)
+    if rec is not None:
+        rec["actual_bet"] = round(float(actual_bet), 2)
+
+
+def clear_solo_game(dm: Any, guild_id: str, user_id: str):
+    """Call under balance_lock together with the payout/refund. Returns the removed record."""
+    store = _get_solo_store(dm)
+    users = store.get(str(guild_id))
+    if not isinstance(users, dict):
+        return None
+    rec = users.pop(str(user_id), None)
+    if not users:
+        store.pop(str(guild_id), None)
+    return rec

@@ -176,7 +176,15 @@ class FishingButtons(discord.ui.View):
             
             if await self.data_manager.save_all_async() is False:
                 logger.critical("保存漁獲寫檔失敗 guild=%s user=%s", guild_id, user_id)
-                await interaction.followup.send("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+                # 漁獲已在記憶體中，保持 _saved=True 避免重複加入；把按鈕恢復成可辨識的狀態
+                button.disabled = True
+                button.label = "⚠️ 已記錄，保存失敗"
+                button.style = discord.ButtonStyle.danger
+                try:
+                    await interaction.edit_original_response(view=self)
+                except Exception:
+                    pass
+                await interaction.followup.send("⚠️ 資料保存失敗，這次漁獲可能無法保留，請通知管理員～", ephemeral=True)
                 return
 
             button.label = "✅ 已封存"

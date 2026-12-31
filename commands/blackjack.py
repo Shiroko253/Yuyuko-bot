@@ -91,7 +91,12 @@ class BlackjackButtons(discord.ui.View):
 
     def _is_current_game(self, gd) -> bool:
         """確認資料仍是本局遊戲（game_id 相符）且仍在進行中。"""
-        return bool(gd) and gd.get("game_status") == "ongoing" and gd.get("game_id") == self.game_id
+        if not (bool(gd) and gd.get("game_status") == "ongoing" and gd.get("game_id") == self.game_id):
+            return False
+        # 退款依據是 balance.json 內嵌的進行中紀錄；紀錄不存在代表本局已結算或已退款
+        from utils.blackjack_recovery import get_solo_record
+        rec = get_solo_record(self.data_manager, self.guild_id, self.user_id)
+        return rec is not None and rec.get("game_id") == self.game_id
 
     def _finish_view(self):
         if self.game_id:
@@ -111,42 +116,54 @@ class BlackjackButtons(discord.ui.View):
         try:
             if self.game_id:
                 _LIVE_SOLO_GAME_IDS.discard(self.game_id)
+            from utils.blackjack_recovery import get_solo_record, clear_solo_game, _get_solo_store
             refund_amount = None
             refund_gd = None
+            refund_rec = None
             async with self.data_manager.balance_lock:
                 gd = self.data_manager.blackjack_data.get(self.guild_id,{}).get(self.user_id,{})
+                rec = get_solo_record(self.data_manager, self.guild_id, self.user_id)
                 # 只有本局仍在進行時才退款，舊的 View 超時不會影響新的一局
-                if self._is_current_game(gd):
+                if self._is_current_game(gd) and rec is not None:
                     # [被動重構] 超時退還「實際扣除」的本金
-                    refund_amount = gd.get("actual_bet", gd.get("bet", 0))
+                    refund_amount = round(float(rec.get("actual_bet", 0) or 0), 2)
                     self.data_manager.balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
-                    self.data_manager.balance[self.guild_id][self.user_id] += refund_amount
+                    self.data_manager.balance[self.guild_id][self.user_id] = round(
+                        float(self.data_manager.balance[self.guild_id][self.user_id]) + refund_amount, 2
+                    )
                     gd["game_status"] = "ended"
                     refund_gd = gd
+                    refund_rec = clear_solo_game(self.data_manager, self.guild_id, self.user_id)
             self.stop()
             if refund_amount is not None:
                 ok = await self.data_manager.save_all_async()
-                bal_ok = getattr(self.data_manager, "last_save_results", {}).get("balance", ok)
-                if ok is False or bal_ok is False:
+                results = getattr(self.data_manager, "last_save_results", {}) or {}
+                bal_ok = results.get("balance", ok)
+                if bal_ok is False:
                     logger.critical("21 點超時退款保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
-                    if bal_ok is False and refund_gd is not None:
-                        async with self.data_manager.balance_lock:
-                            self.data_manager.balance[self.guild_id][self.user_id] = round(
-                                float(self.data_manager.balance[self.guild_id][self.user_id]) - refund_amount, 2
-                            )
+                    async with self.data_manager.balance_lock:
+                        self.data_manager.balance[self.guild_id][self.user_id] = round(
+                            float(self.data_manager.balance[self.guild_id][self.user_id]) - refund_amount, 2
+                        )
+                        if refund_gd is not None:
                             refund_gd["game_status"] = "ongoing"
+                        if isinstance(refund_rec, dict):
+                            _get_solo_store(self.data_manager).setdefault(self.guild_id, {})[self.user_id] = refund_rec
                     if self.message:
                         await self.message.edit(embed=discord.Embed(
                             title="⚠️ 遊戲超時，退款保存失敗",
                             description="這局已超時，但退還賭注時資料保存失敗。請稍後再輸入 `/blackjack` 重試或通知管理員～",
                             color=discord.Color.orange()
                         ).set_footer(text="請通知管理員 · 幽幽子"), view=None)
-                elif self.message:
-                    await self.message.edit(embed=discord.Embed(
-                        title="🌸 遊戲超時，幽幽子靈魂小憩～",
-                        description=f"退還你的實際賭注 **{refund_amount:.2f}** 幽靈幣，下次再來一起賞花吧！",
-                        color=discord.Color.blue()
-                    ).set_footer(text="如需再跳舞，請重新開始一局～"), view=None)
+                else:
+                    if ok is False:
+                        logger.critical("21 點超時退款已寫入 balance.json，但其他資料檔保存失敗 guild=%s user=%s", self.guild_id, self.user_id)
+                    if self.message:
+                        await self.message.edit(embed=discord.Embed(
+                            title="🌸 遊戲超時，幽幽子靈魂小憩～",
+                            description=f"退還你的實際賭注 **{refund_amount:.2f}** 幽靈幣，下次再來一起賞花吧！",
+                            color=discord.Color.blue()
+                        ).set_footer(text="如需再跳舞，請重新開始一局～"), view=None)
         except Exception as e:
             logger.exception(f"Timeout 處理失敗: {e}")
 
@@ -174,6 +191,8 @@ class BlackjackButtons(discord.ui.View):
             self.data_manager.balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
             self.data_manager.balance[self.guild_id][self.user_id] += reward
             gd["game_status"] = "ended"
+            from utils.blackjack_recovery import clear_solo_game
+            clear_solo_game(self.data_manager, self.guild_id, self.user_id)
         self._finish_view()
         if await self.data_manager.save_all_async() is False:
             logger.critical("21 點結算保存失敗")
@@ -218,6 +237,8 @@ class BlackjackButtons(discord.ui.View):
                     base_bet = gd["base_bet"]; actual_bet = gd["actual_bet"]; is_gambler = gd["is_gambler"]
                     if pt > 21:
                         gd["game_status"] = "ended"
+                        from utils.blackjack_recovery import clear_solo_game
+                        clear_solo_game(self.data_manager, self.guild_id, self.user_id)
                         outcome = "bust"
                     elif pt == 21:
                         # 抽到 21 點：付款與結束狀態在同一個鎖區塊內完成，避免與停牌重複結算
@@ -226,6 +247,8 @@ class BlackjackButtons(discord.ui.View):
                         self.data_manager.balance.setdefault(self.guild_id, {}).setdefault(self.user_id, 0.0)
                         self.data_manager.balance[self.guild_id][self.user_id] += reward
                         gd["game_status"] = "ended"
+                        from utils.blackjack_recovery import clear_solo_game
+                        clear_solo_game(self.data_manager, self.guild_id, self.user_id)
                         outcome = "blackjack"
                     else:
                         outcome = "continue"
@@ -283,6 +306,8 @@ class BlackjackButtons(discord.ui.View):
                     pc = gd["player_cards"]; dc = gd["dealer_cards"]
                     base_bet = gd["base_bet"]; actual_bet = gd["actual_bet"]; ig = gd["is_gambler"]
                     gd["game_status"] = "ended"
+                    from utils.blackjack_recovery import clear_solo_game
+                    clear_solo_game(self.data_manager, self.guild_id, self.user_id)
                     self.game.dealer_cards = dc
                     self.game.dealer_play()
                     dc = self.game.dealer_cards
@@ -360,12 +385,16 @@ class BlackjackButtons(discord.ui.View):
                         gd["actual_bet"] = doubled_actual_bet
                         gd["double_down_used"] = True
                         self.data_manager.balance[self.guild_id][self.user_id] -= actual_bet
+                        from utils.blackjack_recovery import update_solo_bet
+                        update_solo_bet(self.data_manager, self.guild_id, self.user_id, doubled_actual_bet)
 
                         pc = gd["player_cards"]; dc = gd["dealer_cards"]
                         pc.append(self.game.draw_card())
                         player_total = self.game.calculate_hand(pc)
                         gd["player_cards"] = pc
                         gd["game_status"] = "ended"
+                        from utils.blackjack_recovery import clear_solo_game
+                        clear_solo_game(self.data_manager, self.guild_id, self.user_id)
 
                         if player_total <= 21:
                             self.game.dealer_cards = dc
@@ -450,18 +479,22 @@ class Blackjack(commands.Cog):
             stale_refund = 0.0
             stale_gd = None
             async with dm.balance_lock:
+                from utils.blackjack_recovery import get_solo_record, clear_solo_game
                 existing_gd = dm.blackjack_data.get(gid, {}).get(uid, {})
-                if existing_gd.get("game_status") == "ongoing":
-                    existing_id = existing_gd.get("game_id")
+                existing_rec = get_solo_record(dm, gid, uid)
+                if existing_rec is not None:
+                    existing_id = existing_rec.get("game_id")
                     if existing_id and existing_id in _LIVE_SOLO_GAME_IDS:
                         start_error = "ongoing"
                     else:
                         # 先前未完成的對局已無活躍畫面（例如啟動時退款保存失敗），在此重試退款
-                        stale_refund = round(float(existing_gd.get("actual_bet", existing_gd.get("bet", 0)) or 0), 2)
+                        stale_refund = round(float(existing_rec.get("actual_bet", 0) or 0), 2)
                         dm.balance.setdefault(gid, {}).setdefault(uid, 0.0)
                         dm.balance[gid][uid] = round(float(dm.balance[gid][uid]) + stale_refund, 2)
-                        existing_gd["game_status"] = "ended"
-                        stale_gd = existing_gd
+                        stale_rec = clear_solo_game(dm, gid, uid)
+                        if isinstance(existing_gd, dict):
+                            existing_gd["game_status"] = "ended"
+                        stale_gd = (existing_gd, stale_rec)
                         start_error = "stale_refund"
 
                 ub = round(dm.balance.get(gid, {}).get(uid, 0), 2)
@@ -501,18 +534,25 @@ class Blackjack(commands.Cog):
                         dm.blackjack_data[gid][uid]["game_status"] = "ended"
                     else:
                         committed_ongoing = True
+                        from utils.blackjack_recovery import record_solo_game
+                        record_solo_game(dm, gid, uid, actual_bet, dm.blackjack_data[gid][uid]["game_id"])
 
             # Discord 回覆放在鎖外，避免佔用全域 balance_lock
             if start_error == "stale_refund":
                 await ctx.defer(ephemeral=True)
                 ok = await dm.save_all_async()
-                bal_ok = getattr(dm, "last_save_results", {}).get("balance", ok)
-                if ok is False or bal_ok is False:
+                bal_ok = (getattr(dm, "last_save_results", {}) or {}).get("balance", ok)
+                if bal_ok is False:
                     logger.critical("單人 21 點重試退款保存失敗 guild=%s user=%s", gid, uid)
                     if bal_ok is False and stale_gd is not None:
                         async with dm.balance_lock:
                             dm.balance[gid][uid] = round(float(dm.balance[gid][uid]) - stale_refund, 2)
-                            stale_gd["game_status"] = "ongoing"
+                            from utils.blackjack_recovery import _get_solo_store
+                            _egd, _erec = stale_gd
+                            if isinstance(_egd, dict):
+                                _egd["game_status"] = "ongoing"
+                            if isinstance(_erec, dict):
+                                _get_solo_store(dm).setdefault(gid, {})[uid] = _erec
                     await ctx.followup.send(
                         "⚠️ 偵測到你有一局先前未完成的 21 點，但退還賭注時資料保存失敗，請通知管理員～",
                         ephemeral=True,
@@ -588,10 +628,13 @@ class Blackjack(commands.Cog):
                 try:
                     async with dm.balance_lock:
                         gd = dm.blackjack_data.get(gid, {}).get(uid, {})
-                        if gd.get("game_status") == "ongoing":
+                        from utils.blackjack_recovery import get_solo_record, clear_solo_game
+                        if get_solo_record(dm, gid, uid) is not None:
                             dm.balance.setdefault(gid, {}).setdefault(uid, 0.0)
                             dm.balance[gid][uid] = round(dm.balance[gid][uid] + actual_bet, 2)
-                            gd["game_status"] = "ended"
+                            if isinstance(gd, dict):
+                                gd["game_status"] = "ended"
+                            clear_solo_game(dm, gid, uid)
                     if await dm.save_all_async() is False:
                         logger.critical("Blackjack 狀態回滾保存失敗 guild=%s user=%s", gid, uid)
                 except Exception:

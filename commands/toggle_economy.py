@@ -31,7 +31,10 @@ class ToggleEconomy(commands.Cog):
         guild_conf = self.data_manager.guild_config.setdefault(guild_id, {})
         current = guild_conf.get("economy_enabled", True)
         guild_conf["economy_enabled"] = not current
-        await self.data_manager.save_all_async()
+        if await self.data_manager.save_all_async() is False:
+            logger.critical("toggle_economy 保存失敗 guild=%s", guild_id)
+            await ctx.respond("⚠️ 資料保存失敗，這次操作可能無法保留，請通知管理員～", ephemeral=True)
+            return
 
         state = "開啟" if guild_conf["economy_enabled"] else "關閉"
         await ctx.respond(f"🌸 這個伺服器的幽靈幣系統已**{state}**。", ephemeral=True)

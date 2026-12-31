@@ -384,7 +384,8 @@ class LoanConfirmView(discord.ui.View):
                     # 借貸時因扣信譽被列入黑名單，回滾後信譽恢復，移出黑名單
                     bl.remove(user_id)
         try:
-            await dm.save_all_async()
+            if await dm.save_all_async() is False:
+                logger.critical("PVP 借貸回滾保存失敗: %s %s", guild_id, user_id)
         except Exception:
             logger.error("PVP 借貸回滾保存失敗", exc_info=True)
         logger.info(f"PVP 借貸已回滾: {user_id} {self.loan_amount:.2f}")
@@ -496,7 +497,9 @@ class LoanConfirmView(discord.ui.View):
                 return
 
             # [終極優化] 鎖釋放後，呼叫一次 save_all_async，三個經濟檔案會一起被深拷貝並安全寫入！
-            await dm.save_all_async()
+            if await dm.save_all_async() is False:
+                logger.critical("PVP 借貸保存失敗 guild=%s user=%s", guild_id, user_id)
+                await interaction.followup.send("⚠️ 資料保存失敗，這次借貸可能無法保留，請通知管理員～", ephemeral=True)
 
             async def rollback():
                 await self._rollback_loan(guild_id, user_id, snapshot)

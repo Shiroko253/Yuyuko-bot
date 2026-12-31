@@ -117,7 +117,11 @@ class SakuraDataManager:
         _legacy_pvp_path = os.path.join(self.economy_dir, "pvp_active_games.json")
         if os.path.exists(_legacy_pvp_path):
             _legacy_pvp = self._load_json(_legacy_pvp_path)
-            if isinstance(_legacy_pvp, dict):
+            if not isinstance(_legacy_pvp, dict):
+                # 合法 JSON 但不是 dict：立即保護，讓 on_ready 的主人私訊包含此檔
+                logger.critical("PVP 進行中紀錄 %s 格式非 dict，已保留副本並保護原檔", _legacy_pvp_path)
+                self._protect_corrupt_json(_legacy_pvp_path)
+            else:
                 for _k, _v in _legacy_pvp.items():
                     if isinstance(_v, dict) and _k not in self.pvp_active_games:
                         _v.setdefault("status", "active")
@@ -518,7 +522,18 @@ class SakuraDataManager:
         # Invariant: active PVP records are embedded in balance.json ("_pvp_active_games")
         # and written in the same fsync + os.replace as player balances, so disk never has
         # an active record without the matching bet deduction, nor after payout/refund.
+        self.last_save_results = {}
         balance_payload = dict(snapshot["balance"])
+        # Solo blackjack refund state is embedded the same way ("_solo_bj_active").
+        solo_active = {
+            gid: dict(users) for gid, users in (snapshot.get("solo_bj_active") or {}).items()
+            if isinstance(users, dict) and users
+        }
+        balance_payload.pop("_solo_bj_active", None)
+        if solo_active:
+            balance_payload["_solo_bj_active"] = solo_active
+        if snapshot.get("solo_bj_migrated"):
+            balance_payload["_solo_bj_migrated"] = True
         active_pvp = {
             k: v for k, v in (snapshot.get("pvp_active_games") or {}).items()
             if isinstance(v, dict) and v.get("status", "active") == "active"
@@ -549,9 +564,17 @@ class SakuraDataManager:
         return all(r is not False for r in results_map.values())
 
     def _build_snapshot(self) -> dict:
+        # 確保舊版 blackjack.json 的進行中單人對局已遷移到內嵌紀錄
+        try:
+            from utils.blackjack_recovery import _get_solo_store
+            _get_solo_store(self)
+        except Exception:
+            logger.exception("遷移單人 21 點進行中紀錄失敗")
         return {
             "balance": copy.deepcopy(self.balance),
             "pvp_active_games": copy.deepcopy(getattr(self, "pvp_active_games", {})),
+            "solo_bj_active": copy.deepcopy(getattr(self, "solo_bj_active", {})),
+            "solo_bj_migrated": bool(getattr(self, "solo_bj_migrated", False)),
             "server_vault": copy.deepcopy(self.server_vault),
             "personal_bank": copy.deepcopy(self.personal_bank),
             "credit": copy.deepcopy(self.credit),
