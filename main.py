@@ -113,6 +113,15 @@ class SakuraDataManager:
         # PVP 進行中紀錄內嵌於 balance.json 的 "_pvp_active_games"，載入時抽離以免污染 guild->balance 結構
         _embedded_pvp = self.balance.pop("_pvp_active_games", None) if isinstance(self.balance, dict) else None
         self.pvp_active_games = _embedded_pvp if isinstance(_embedded_pvp, dict) else {}
+        # 單人 21 點退款紀錄同樣內嵌（"_solo_bj_active" / "_solo_bj_migrated"），在這裡一起抽離，
+        # 避免啟動時其他檔案損毀、恢復流程提早返回時，保留鍵一直留在 balance 裡
+        _embedded_solo = self.balance.pop("_solo_bj_active", None) if isinstance(self.balance, dict) else None
+        self.solo_bj_active = {}
+        if isinstance(_embedded_solo, dict):
+            for _gid, _users in _embedded_solo.items():
+                if isinstance(_users, dict):
+                    self.solo_bj_active[str(_gid)] = {str(_u): _r for _u, _r in _users.items()}
+        self.solo_bj_migrated = bool(self.balance.pop("_solo_bj_migrated", False)) if isinstance(self.balance, dict) else False
         self.last_save_results = {}
         _legacy_pvp_path = os.path.join(self.economy_dir, "pvp_active_games.json")
         if os.path.exists(_legacy_pvp_path):
