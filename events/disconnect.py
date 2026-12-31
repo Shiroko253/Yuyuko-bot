@@ -262,13 +262,6 @@ class SakuraDrift(commands.Cog):
         except Exception as e:
             logger.error(f"靈訊傳送失敗: {e}", exc_info=True)
 
-    async def cog_load(self) -> None:
-        """當模組綻放，啟動幽幽子的心跳守望任務"""
-        self._init_bot_status()
-        if self.bg_task is None or self.bg_task.done():
-            self.bg_task = asyncio.create_task(self._heartbeat_watch())
-            logger.info("幽幽子的心跳守望任務已啟動")
-
     async def close_http_session(self) -> None:
         if self.bg_task and not self.bg_task.done():
             self.bg_task.cancel()

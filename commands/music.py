@@ -1,25 +1,30 @@
-"""Per-guild voice music playback for Yuyuko."""
+"""Per-guild voice music playback for Yuyuko (SoundCloud only)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import shutil
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlparse
 
 import discord
 from discord.ext import commands
+from discord.utils import escape_markdown
 
 logger = logging.getLogger("SakuraBot.commands.music")
 
 IDLE_DISCONNECT_SECONDS = 180
+PAUSE_TIMEOUT_SECONDS = 600
+STREAM_CACHE_TTL_SECONDS = 60
 MAX_QUEUE_SIZE = 50
 DEFAULT_VOLUME = 50
-FFMPEG_BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+FFMPEG_BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5"
 FFMPEG_OPTIONS = "-vn"
 SEARCH_LIMIT = 5
+QUEUE_DESCRIPTION_LIMIT = 3800
 SOUNDCLOUD_HOSTS = {
     "soundcloud.com",
     "www.soundcloud.com",
@@ -29,6 +34,7 @@ SOUNDCLOUD_HOSTS = {
 UNSUPPORTED_LINK_MESSAGE = "只支援 SoundCloud 的歌名或連結哦～"
 PREVIEW_MESSAGE = "這首歌在 SoundCloud 只能試聽片段，可能是 Go+ 限制，幽幽子沒辦法完整播放～"
 BLOCKED_MESSAGE = "這首歌在 SoundCloud 無法播放，可能是地區或版權限制～"
+PINK = discord.Color.from_rgb(255, 182, 193)
 
 
 @dataclass
@@ -40,6 +46,37 @@ class Track:
     uploader: str = "未知上傳者"
     duration: Optional[int] = None
     thumbnail: Optional[str] = None
+    # Stream resolved by /play, reused by _start_next while it is fresh.
+    stream_url: Optional[str] = None
+    resolved_at: float = 0.0
+    # Playlist entries are queued lazily and resolved when they start playing.
+    lazy: bool = False
+
+    def fresh_stream_url(self, now: Optional[float] = None) -> Optional[str]:
+        if not self.stream_url:
+            return None
+        now = time.monotonic() if now is None else now
+        if now - self.resolved_at > STREAM_CACHE_TTL_SECONDS:
+            return None
+        return self.stream_url
+
+    def cache_stream(self, stream_url: Optional[str]) -> None:
+        self.stream_url = stream_url
+        self.resolved_at = time.monotonic() if stream_url else 0.0
+
+    def apply_info(self, info: dict) -> None:
+        if info.get("title"):
+            self.title = info["title"]
+        if info.get("uploader"):
+            self.uploader = info["uploader"]
+        if info.get("duration") is not None:
+            self.duration = info["duration"]
+        if info.get("thumbnail"):
+            self.thumbnail = info["thumbnail"]
+        webpage_url = info.get("webpage_url")
+        if webpage_url and is_soundcloud_url(webpage_url):
+            self.webpage_url = webpage_url
+        self.lazy = False
 
 
 @dataclass
@@ -51,6 +88,9 @@ class GuildQueue:
     volume: int = DEFAULT_VOLUME
     text_channel_id: Optional[int] = None
     starting: bool = False
+    announce_start: bool = True
+    paused_at: Optional[float] = None
+    empty_leaving: bool = False
 
     def enqueue(self, track: Track) -> int:
         if len(self.items) >= MAX_QUEUE_SIZE:
@@ -69,6 +109,8 @@ class GuildQueue:
         self.items.clear()
         self.current = None
         self.starting = False
+        self.announce_start = True
+        self.paused_at = None
 
     def set_volume(self, value: int) -> int:
         self.volume = max(0, min(100, int(value)))
@@ -76,6 +118,16 @@ class GuildQueue:
 
     def snapshot(self) -> list[Track]:
         return list(self.items)
+
+
+@dataclass
+class ResolveResult:
+    """Tracks to queue, plus playlist entries skipped or cut past the limit."""
+
+    tracks: list[dict] = field(default_factory=list)
+    skipped: int = 0
+    truncated: int = 0
+    is_playlist: bool = False
 
 
 def looks_like_url(query: str) -> bool:
@@ -95,6 +147,19 @@ def is_soundcloud_playlist_url(query: str) -> bool:
         return False
     path = (urlparse(query.strip()).path or "").lower()
     return "/sets/" in path
+
+
+def is_short_soundcloud_url(query: str) -> bool:
+    if not is_soundcloud_url(query):
+        return False
+    host = (urlparse(query.strip()).hostname or "").lower()
+    return host == "on.soundcloud.com"
+
+
+def is_playlist_info(info: Optional[dict]) -> bool:
+    if not info:
+        return False
+    return info.get("_type") in ("playlist", "multi_video") or info.get("entries") is not None
 
 
 class MusicResolveError(Exception):
@@ -157,6 +222,13 @@ def pick_stream_url(info: dict) -> str:
     raise MusicResolveError(BLOCKED_MESSAGE)
 
 
+def _safe_duration(value) -> Optional[int]:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def track_info_from_soundcloud(info: dict) -> dict:
     if not info:
         raise MusicResolveError("找不到這首歌")
@@ -169,104 +241,154 @@ def track_info_from_soundcloud(info: dict) -> dict:
     if info.get("is_live"):
         raise MusicResolveError("直播目前不能加入歌單～")
 
-    duration = info.get("duration")
-    try:
-        duration = int(duration) if duration is not None else None
-    except (TypeError, ValueError):
-        duration = None
-
     return {
         "title": info.get("title") or "未命名的歌曲",
         "uploader": info.get("uploader") or info.get("channel") or "未知上傳者",
         "webpage_url": webpage_url,
         "stream_url": pick_stream_url(info),
-        "duration": duration,
+        "duration": _safe_duration(info.get("duration")),
         "thumbnail": info.get("thumbnail"),
+        "lazy": False,
     }
 
 
-def _ydl_options(*, playlist: bool) -> dict:
+def _title_from_url(url: str) -> str:
+    path = (urlparse(url).path or "").rstrip("/")
+    slug = path.rsplit("/", 1)[-1] if path else ""
+    slug = slug.replace("-", " ").replace("_", " ").strip()
+    return slug or "未命名的歌曲"
+
+
+def lazy_track_from_entry(entry: dict) -> Optional[dict]:
+    """Queue metadata from a flat playlist entry, without resolving its stream."""
+    url = entry.get("webpage_url") or entry.get("url") or ""
+    if not url or not looks_like_url(url):
+        return None
+    host = (urlparse(url).hostname or "").lower()
+    if not is_soundcloud_url(url) and host != "api.soundcloud.com":
+        return None
+    return {
+        "title": entry.get("title") or _title_from_url(url),
+        "uploader": entry.get("uploader") or entry.get("channel") or "未知上傳者",
+        "webpage_url": url,
+        "stream_url": None,
+        "duration": _safe_duration(entry.get("duration")),
+        "thumbnail": entry.get("thumbnail"),
+        "lazy": True,
+    }
+
+
+def _ydl_options(*, playlist: bool, flat: bool = False) -> dict:
     return {
         "format": "bestaudio/best",
         "noplaylist": not playlist,
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
-        "extract_flat": False,
-        "playlistend": MAX_QUEUE_SIZE if playlist else None,
+        # Flat playlist entries are cheap; each track is resolved when it plays.
+        "extract_flat": "in_playlist" if flat else False,
+        "ignoreerrors": bool(flat),
+        "playlistend": None,
     }
 
 
-def _extract_info(query: str, *, playlist: bool) -> dict:
+def _extract_info(query: str, *, playlist: bool, flat: bool = False) -> dict:
     import yt_dlp
 
-    with yt_dlp.YoutubeDL(_ydl_options(playlist=playlist)) as ydl:
+    with yt_dlp.YoutubeDL(_ydl_options(playlist=playlist, flat=flat)) as ydl:
         info = ydl.extract_info(query, download=False)
     if not info:
         raise MusicResolveError("找不到這首歌")
     return info
 
 
-def _entries_from_info(info: dict) -> list[dict]:
+def _entries_from_info(info: dict) -> list:
     if info.get("entries") is None and info.get("_type") != "playlist":
         return [info]
-    return [entry for entry in (info.get("entries") or []) if entry]
+    return list(info.get("entries") or [])
 
 
-def resolve_soundcloud_query(query: str) -> list[dict]:
-    """Resolve a SoundCloud search, track, or set. Call this off the event loop."""
+def _friendly_extract_error(exc: Exception, fallback: str) -> MusicResolveError:
+    message = str(exc).lower()
+    if "drm" in message:
+        return MusicResolveError("這首歌在 SoundCloud 有加密保護，幽幽子沒辦法播放～")
+    if "geo" in message or "block" in message or "not available" in message:
+        return MusicResolveError(BLOCKED_MESSAGE)
+    return MusicResolveError(fallback)
+
+
+def _resolve_single_entry(entry: dict) -> dict:
+    if not entry.get("formats"):
+        url = entry.get("webpage_url") or entry.get("url")
+        if url:
+            entry = _extract_info(url, playlist=False)
+            if is_playlist_info(entry):
+                nested = [item for item in _entries_from_info(entry) if item]
+                if not nested:
+                    raise MusicResolveError("找不到這首歌")
+                entry = nested[0]
+    return track_info_from_soundcloud(entry)
+
+
+def _playlist_result(info: dict) -> ResolveResult:
+    result = ResolveResult(is_playlist=True)
+    for entry in _entries_from_info(info):
+        if not entry:
+            result.skipped += 1
+            continue
+        lazy = lazy_track_from_entry(entry)
+        if lazy is None:
+            result.skipped += 1
+            continue
+        if len(result.tracks) >= MAX_QUEUE_SIZE:
+            result.truncated += 1
+            continue
+        result.tracks.append(lazy)
+    if not result.tracks:
+        raise MusicResolveError("這個 SoundCloud 歌單裡沒有可以播放的歌～")
+    return result
+
+
+def resolve_soundcloud_request(query: str) -> ResolveResult:
+    """Resolve a SoundCloud search, track, short link, or set. Call off the event loop."""
     text = (query or "").strip()
     if not text:
         raise MusicResolveError("請輸入 SoundCloud 歌名或連結～")
     if looks_like_url(text) and not is_soundcloud_url(text):
         raise MusicResolveError(UNSUPPORTED_LINK_MESSAGE)
 
-    if is_soundcloud_playlist_url(text):
-        info = _extract_info(text, playlist=True)
-        resolved = []
-        last_error = None
-        for entry in _entries_from_info(info)[:MAX_QUEUE_SIZE]:
-            try:
-                if not entry.get("formats") and entry.get("webpage_url"):
-                    entry = _extract_info(entry["webpage_url"], playlist=False)
-                resolved.append(track_info_from_soundcloud(entry))
-            except MusicResolveError as exc:
-                last_error = exc
-                continue
-            except Exception:
-                continue
-        if not resolved:
-            raise last_error or MusicResolveError(BLOCKED_MESSAGE)
-        return resolved
-
     if is_soundcloud_url(text):
+        # Sets and short links may point at a playlist; detect that from the result.
+        wants_playlist = is_soundcloud_playlist_url(text) or is_short_soundcloud_url(text)
         try:
-            info = _extract_info(text, playlist=False)
+            info = _extract_info(text, playlist=wants_playlist, flat=wants_playlist)
         except MusicResolveError:
             raise
         except Exception as exc:
-            message = str(exc).lower()
-            if "geo" in message or "block" in message or "not available" in message:
-                raise MusicResolveError(BLOCKED_MESSAGE) from exc
-            raise MusicResolveError("幽幽子找不到這首 SoundCloud 歌曲～") from exc
-        if info.get("entries") is not None:
-            entries = _entries_from_info(info)
-            if not entries:
-                raise MusicResolveError("找不到這首歌")
-            info = entries[0]
-        return [track_info_from_soundcloud(info)]
+            raise _friendly_extract_error(
+                exc,
+                "幽幽子找不到這個 SoundCloud 歌單～" if wants_playlist else "幽幽子找不到這首 SoundCloud 歌曲～",
+            ) from exc
+        if is_playlist_info(info):
+            return _playlist_result(info)
+        try:
+            return ResolveResult(tracks=[_resolve_single_entry(info)])
+        except MusicResolveError:
+            raise
+        except Exception as exc:
+            raise _friendly_extract_error(exc, "幽幽子找不到這首 SoundCloud 歌曲～") from exc
 
     try:
-        info = _extract_info(f"scsearch{SEARCH_LIMIT}:{text}", playlist=True)
+        info = _extract_info(f"scsearch{SEARCH_LIMIT}:{text}", playlist=True, flat=True)
     except Exception as exc:
         raise MusicResolveError("幽幽子在 SoundCloud 搜尋時出了點狀況～") from exc
 
     last_error = MusicResolveError("幽幽子在 SoundCloud 找不到可以播放的歌～")
     for entry in _entries_from_info(info):
+        if not entry:
+            continue
         try:
-            if not entry.get("formats") and (entry.get("webpage_url") or entry.get("url")):
-                entry = _extract_info(entry.get("webpage_url") or entry.get("url"), playlist=False)
-            return [track_info_from_soundcloud(entry)]
+            return ResolveResult(tracks=[_resolve_single_entry(entry)])
         except MusicResolveError as exc:
             last_error = exc
             continue
@@ -275,12 +397,28 @@ def resolve_soundcloud_query(query: str) -> list[dict]:
     raise last_error
 
 
+def resolve_soundcloud_query(query: str) -> list[dict]:
+    """Resolve a SoundCloud search, track, or set. Call this off the event loop."""
+    return resolve_soundcloud_request(query).tracks
+
+
 def extract_track_info(query: str) -> dict:
     """Resolve one queued SoundCloud track URL back into a fresh stream."""
-    results = resolve_soundcloud_query(query)
-    if not results:
-        raise MusicResolveError("找不到這首歌")
-    return results[0]
+    text = (query or "").strip()
+    if not is_soundcloud_url(text) and "api.soundcloud.com" not in text:
+        raise MusicResolveError(UNSUPPORTED_LINK_MESSAGE if text else "找不到這首歌")
+    try:
+        info = _extract_info(text, playlist=False)
+    except MusicResolveError:
+        raise
+    except Exception as exc:
+        raise _friendly_extract_error(exc, "幽幽子找不到這首 SoundCloud 歌曲～") from exc
+    if is_playlist_info(info):
+        entries = [entry for entry in _entries_from_info(info) if entry]
+        if not entries:
+            raise MusicResolveError("找不到這首歌")
+        info = entries[0]
+    return _resolve_single_entry(info)
 
 
 def ensure_opus_loaded() -> None:
@@ -296,6 +434,40 @@ def ensure_opus_loaded() -> None:
     logger.warning("找不到 libopus，語音播放可能無法使用")
 
 
+def link_title(track: Track) -> str:
+    title = escape_markdown(track.title or "未命名的歌曲")
+    if track.webpage_url and looks_like_url(track.webpage_url):
+        return f"[{title}]({track.webpage_url})"
+    return f"**{title}**"
+
+
+def build_queue_description(state: GuildQueue, limit: int = QUEUE_DESCRIPTION_LIMIT) -> str:
+    lines: list[str] = []
+    if state.current:
+        current = state.current
+        lines.append(
+            f"**正在唱：** {link_title(current)} · {escape_markdown(current.uploader)} "
+            f"`{format_duration(current.duration)}`"
+        )
+    items = state.snapshot()
+    shown = 0
+    for index, track in enumerate(items, start=1):
+        line = (
+            f"`{index}.` {link_title(track)} · {escape_markdown(track.uploader)} "
+            f"`{format_duration(track.duration)}` · {escape_markdown(track.requester_name)}"
+        )
+        remaining_after = len(items) - (shown + 1)
+        tail = len(f"\n……還有 {remaining_after} 首") if remaining_after else 0
+        if len("\n".join(lines + [line])) + tail > limit:
+            break
+        lines.append(line)
+        shown += 1
+    hidden = len(items) - shown
+    if hidden > 0:
+        lines.append(f"……還有 {hidden} 首")
+    return "\n".join(lines)
+
+
 class Music(commands.Cog):
     """幽幽子的櫻花留聲機：只負責在語音頻道播放歌曲。"""
 
@@ -304,22 +476,30 @@ class Music(commands.Cog):
         self.states: dict[int, GuildQueue] = {}
         self.locks: dict[int, asyncio.Lock] = {}
         self.idle_tasks: dict[int, asyncio.Task] = {}
+        self.pause_tasks: dict[int, asyncio.Task] = {}
         self.generations: dict[int, int] = {}
         ensure_opus_loaded()
+        # py-cord 2.6.1 never calls cog_load, so install the close hook here.
+        self._install_close_hook()
         logger.info("🌸 櫻花留聲機已醒，等著在語音頻道唱歌～")
 
     def cog_unload(self) -> None:
-        for task in list(self.idle_tasks.values()):
+        guild_ids = set(self.states) | set(self.generations)
+        for voice in list(getattr(self.bot, "voice_clients", []) or []):
+            if getattr(voice, "guild", None) is not None:
+                guild_ids.add(voice.guild.id)
+        # Invalidate pending end callbacks before stopping players.
+        for guild_id in guild_ids:
+            self._bump_generation(guild_id)
+        for task in list(self.idle_tasks.values()) + list(self.pause_tasks.values()):
             task.cancel()
         self.idle_tasks.clear()
+        self.pause_tasks.clear()
         for voice in list(getattr(self.bot, "voice_clients", []) or []):
             try:
                 voice.stop()
             except Exception:
                 pass
-
-    async def cog_load(self) -> None:
-        self._install_close_hook()
 
     def _install_close_hook(self) -> None:
         """Disconnect voice before the existing bot.close cleanup runs."""
@@ -355,8 +535,47 @@ class Music(commands.Cog):
             task.cancel()
 
     def _schedule_idle(self, guild_id: int) -> None:
+        """Start the idle timer unless something is playing, paused, queued, or starting."""
+        guild = self.bot.get_guild(guild_id)
+        voice = guild.voice_client if guild else None
+        state = self.states.get(guild_id)
+        if voice is not None and (voice.is_playing() or voice.is_paused()):
+            return
+        if state is not None and (state.current is not None or state.starting or state.items):
+            return
         self._cancel_idle(guild_id)
         self.idle_tasks[guild_id] = asyncio.create_task(self._idle_disconnect(guild_id))
+
+    def _cancel_pause_timeout(self, guild_id: int) -> None:
+        task = self.pause_tasks.pop(guild_id, None)
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _schedule_pause_timeout(self, guild_id: int) -> None:
+        self._cancel_pause_timeout(guild_id)
+        self.pause_tasks[guild_id] = asyncio.create_task(self._pause_timeout(guild_id))
+
+    async def _pause_timeout(self, guild_id: int) -> None:
+        try:
+            await asyncio.sleep(PAUSE_TIMEOUT_SECONDS)
+            guild = self.bot.get_guild(guild_id)
+            voice = guild.voice_client if guild else None
+            if voice is None or not voice.is_paused():
+                return
+            async with self._lock(guild_id):
+                self._bump_generation(guild_id)
+                self._state(guild_id).clear()
+                try:
+                    voice.stop()
+                except Exception:
+                    pass
+            await self._announce(guild_id, "🌸 暫停太久了，幽幽子先把歌停下來、收起歌單，回去休息囉～")
+            await self._disconnect_guild(guild_id, clear=True)
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self.pause_tasks.get(guild_id) is asyncio.current_task():
+                self.pause_tasks.pop(guild_id, None)
 
     async def _idle_disconnect(self, guild_id: int) -> None:
         try:
@@ -364,7 +583,7 @@ class Music(commands.Cog):
             guild = self.bot.get_guild(guild_id)
             voice = guild.voice_client if guild else None
             state = self.states.get(guild_id)
-            if voice is None or (state and (state.current or state.items)):
+            if voice is None or (state and (state.current or state.items or state.starting)):
                 return
             if voice.is_playing() or voice.is_paused():
                 return
@@ -382,6 +601,7 @@ class Music(commands.Cog):
 
     async def _disconnect_guild(self, guild_id: int, *, clear: bool) -> None:
         self._cancel_idle(guild_id)
+        self._cancel_pause_timeout(guild_id)
         self._bump_generation(guild_id)
         guild = self.bot.get_guild(guild_id)
         voice = guild.voice_client if guild else None
@@ -399,6 +619,7 @@ class Music(commands.Cog):
             state = self.states.get(guild_id)
             if state:
                 state.clear()
+                state.empty_leaving = False
 
     async def _announce(self, guild_id: int, content: str = "", embed: Optional[discord.Embed] = None) -> None:
         state = self.states.get(guild_id)
@@ -437,13 +658,25 @@ class Music(commands.Cog):
         return voice
 
     async def _reply(self, ctx: discord.ApplicationContext, message: str, *, embed: Optional[discord.Embed] = None) -> None:
-        kwargs = {"ephemeral": True}
-        if embed is not None:
-            kwargs = {"embed": embed, "ephemeral": False}
+        # A followup cannot be ephemeral after a public defer, so followups are public.
         if ctx.response.is_done():
-            await ctx.followup.send(message if embed is None else None, **kwargs)
+            if embed is not None:
+                await ctx.followup.send(embed=embed)
+            else:
+                await ctx.followup.send(message)
+        elif embed is not None:
+            await ctx.respond(embed=embed)
         else:
-            await ctx.respond(message if embed is None else None, **kwargs)
+            await ctx.respond(message, ephemeral=True)
+
+    def _bot_busy_elsewhere(self, voice, channel) -> bool:
+        if voice is None or not voice.is_connected() or voice.channel is None:
+            return False
+        if voice.channel.id == channel.id:
+            return False
+        bot_id = self.bot.user.id if self.bot.user else None
+        playing = voice.is_playing() or voice.is_paused()
+        return playing and channel_has_listeners(voice.channel, bot_id)
 
     async def _connect_to_author(self, ctx: discord.ApplicationContext) -> Optional[discord.VoiceClient]:
         if not ctx.guild:
@@ -463,8 +696,23 @@ class Music(commands.Cog):
 
         voice = ctx.guild.voice_client
         try:
+            if voice is not None and not voice.is_connected():
+                # Drop a stale client before reconnecting.
+                try:
+                    await voice.disconnect(force=True)
+                except Exception:
+                    pass
+                voice = ctx.guild.voice_client
+                if voice is not None and not voice.is_connected():
+                    voice = None
             if voice and voice.is_connected():
                 if voice.channel and voice.channel.id != channel.id:
+                    if self._bot_busy_elsewhere(voice, channel):
+                        await self._reply(
+                            ctx,
+                            f"🌸 幽幽子正在 **{voice.channel.name}** 唱歌，那邊還有人在聽，先沒辦法過去哦～",
+                        )
+                        return None
                     await voice.move_to(channel)
             else:
                 voice = await channel.connect(reconnect=True, timeout=20.0)
@@ -485,75 +733,23 @@ class Music(commands.Cog):
     async def _resolve(self, query: str) -> dict:
         return await asyncio.to_thread(extract_track_info, query)
 
-    async def _resolve_query(self, query: str) -> list[dict]:
-        return await asyncio.to_thread(resolve_soundcloud_query, query)
+    async def _resolve_query(self, query: str) -> ResolveResult:
+        return await asyncio.to_thread(resolve_soundcloud_request, query)
 
-    async def _start_next(self, guild_id: int) -> None:
-        async with self._lock(guild_id):
-            guild = self.bot.get_guild(guild_id)
-            voice = guild.voice_client if guild else None
-            state = self._state(guild_id)
-            if voice is None or not voice.is_connected():
-                state.clear()
-                return
-            if voice.is_playing() or voice.is_paused() or state.starting:
-                return
-            track = state.pop_next()
-            if track is None:
-                self._schedule_idle(guild_id)
-                return
-            state.starting = True
-            generation = self._bump_generation(guild_id)
-            self._cancel_idle(guild_id)
+    async def _stream_for_track(self, track: Track) -> str:
+        cached = track.fresh_stream_url()
+        if cached:
+            return cached
+        info = await self._resolve(track.webpage_url)
+        track.apply_info(info)
+        track.cache_stream(info["stream_url"])
+        return info["stream_url"]
 
-        try:
-            info = await self._resolve(track.webpage_url)
-        except MusicResolveError as e:
-            logger.warning("重新解析歌曲失敗 %s: %s", track.title, e.message)
-            state = self._state(guild_id)
-            state.starting = False
-            state.current = None
-            await self._announce(guild_id, f"🌸 《{track.title}》{e.message} 先跳到下一首～")
-            await self._start_next(guild_id)
-            return
-        except Exception as e:
-            logger.warning("重新解析歌曲失敗 %s: %s", track.title, e)
-            state = self._state(guild_id)
-            state.starting = False
-            state.current = None
-            await self._announce(guild_id, f"🌸 《{track.title}》這首歌幽幽子唱不出來，先跳到下一首～")
-            await self._start_next(guild_id)
-            return
-
-        async with self._lock(guild_id):
-            state = self._state(guild_id)
-            if self.generations.get(guild_id) != generation:
-                state.starting = False
-                if state.current is track:
-                    state.items.insert(0, track)
-                    state.current = None
-                return
-            guild = self.bot.get_guild(guild_id)
-            voice = guild.voice_client if guild else None
-            if voice is None or not voice.is_connected() or state.current is not track:
-                state.starting = False
-                return
-            try:
-                source = self._make_source(info["stream_url"], state.volume)
-                voice.play(source, after=lambda error, gid=guild_id, gen=generation: self._after_play(gid, gen, error))
-                state.starting = False
-            except Exception as e:
-                logger.error("開始播放失敗: %s", e, exc_info=True)
-                state.starting = False
-                state.current = None
-                await self._announce(guild_id, "🌸 播放時出了點狀況，幽幽子先換下一首～")
-                asyncio.create_task(self._start_next(guild_id))
-                return
-
+    def _now_playing_embed(self, track: Track) -> discord.Embed:
         embed = discord.Embed(
             title="🎶 現在播放",
-            description=f"**{track.title}**\n{track.webpage_url}",
-            color=discord.Color.from_rgb(255, 182, 193),
+            description=link_title(track),
+            color=PINK,
         )
         embed.add_field(name="上傳者", value=track.uploader, inline=True)
         embed.add_field(name="長度", value=format_duration(track.duration), inline=True)
@@ -561,7 +757,99 @@ class Music(commands.Cog):
         if track.thumbnail:
             embed.set_thumbnail(url=track.thumbnail)
         embed.set_footer(text="SoundCloud · 櫻花留聲機 · 幽幽子")
-        await self._announce(guild_id, embed=embed)
+        return embed
+
+    async def _start_next(self, guild_id: int) -> Optional[Track]:
+        """Play the next queued track. Returns the track that started, if any."""
+        skipped: list[str] = []
+        while True:
+            async with self._lock(guild_id):
+                guild = self.bot.get_guild(guild_id)
+                voice = guild.voice_client if guild else None
+                state = self._state(guild_id)
+                if voice is None or not voice.is_connected():
+                    state.clear()
+                    return None
+                if voice.is_playing() or voice.is_paused() or state.starting:
+                    return None
+                track = state.pop_next()
+                if track is None:
+                    self._schedule_idle(guild_id)
+                    if skipped:
+                        await self._announce(guild_id, self._skipped_message(skipped))
+                    return None
+                state.starting = True
+                generation = self._bump_generation(guild_id)
+                self._cancel_idle(guild_id)
+
+            failure = None
+            stream_url = None
+            try:
+                stream_url = await self._stream_for_track(track)
+            except MusicResolveError as e:
+                logger.warning("重新解析歌曲失敗 %s: %s", track.title, e.message)
+                failure = e.message
+            except Exception as e:
+                logger.warning("重新解析歌曲失敗 %s: %s", track.title, e)
+                failure = "這首歌幽幽子唱不出來，"
+
+            if failure is not None:
+                async with self._lock(guild_id):
+                    if self.generations.get(guild_id) != generation:
+                        return None
+                    state = self._state(guild_id)
+                    state.starting = False
+                    if state.current is track:
+                        state.current = None
+                skipped.append(f"《{escape_markdown(track.title)}》{failure}")
+                continue
+
+            retry = False
+            async with self._lock(guild_id):
+                state = self._state(guild_id)
+                if self.generations.get(guild_id) != generation:
+                    # /skip, /stop, /leave or a kick took over; leave their state alone.
+                    return None
+                guild = self.bot.get_guild(guild_id)
+                voice = guild.voice_client if guild else None
+                if voice is None or not voice.is_connected() or state.current is not track:
+                    state.starting = False
+                    return None
+                try:
+                    source = self._make_source(stream_url, state.volume)
+                    voice.play(
+                        source,
+                        after=lambda error, gid=guild_id, gen=generation: self._after_play(gid, gen, error),
+                    )
+                    state.starting = False
+                    state.paused_at = None
+                except Exception as e:
+                    logger.error("開始播放失敗: %s", e, exc_info=True)
+                    state.starting = False
+                    state.current = None
+                    retry = True
+            if retry:
+                skipped.append(f"《{escape_markdown(track.title)}》播放時出了點狀況，")
+                continue
+
+            announce = state.announce_start
+            state.announce_start = True
+            if skipped:
+                await self._announce(guild_id, self._skipped_message(skipped))
+            if announce:
+                await self._announce(guild_id, embed=self._now_playing_embed(track))
+            return track
+
+    @staticmethod
+    def _skipped_message(skipped: list[str]) -> str:
+        if len(skipped) == 1:
+            item = skipped[0]
+            if not item.endswith("，"):
+                item += " "
+            return f"🌸 {item}先跳到下一首～"
+        lines = "\n".join(f"・{item.rstrip('，')}" for item in skipped[:10])
+        extra = f"\n……還有 {len(skipped) - 10} 首" if len(skipped) > 10 else ""
+        return f"🌸 有 {len(skipped)} 首唱不出來，先跳過囉～\n{lines}{extra}"
 
     def _after_play(self, guild_id: int, generation: int, error: Optional[Exception]) -> None:
         if error:
@@ -571,14 +859,29 @@ class Music(commands.Cog):
             return
 
         async def _continue():
-            if self.generations.get(guild_id) != generation:
-                return
-            state = self.states.get(guild_id)
-            if state:
-                state.current = None
+            async with self._lock(guild_id):
+                if self.generations.get(guild_id) != generation:
+                    return
+                state = self.states.get(guild_id)
+                finished = state.current if state else None
+                if state:
+                    state.current = None
+                    state.paused_at = None
+                self._cancel_pause_timeout(guild_id)
+            if error:
+                title = escape_markdown(finished.title) if finished else "這首歌"
+                await self._announce(guild_id, f"🌸 《{title}》播放時出了點狀況，先換下一首～")
             await self._start_next(guild_id)
 
-        asyncio.run_coroutine_threadsafe(_continue(), loop)
+        future = asyncio.run_coroutine_threadsafe(_continue(), loop)
+
+        def _log_failure(fut) -> None:
+            try:
+                fut.result()
+            except Exception:
+                logger.exception("播放結束後切換下一首失敗")
+
+        future.add_done_callback(_log_failure)
 
     async def join_voice(self, ctx: discord.ApplicationContext) -> None:
         await ctx.defer()
@@ -591,21 +894,33 @@ class Music(commands.Cog):
         embed = discord.Embed(
             title="🌸 幽幽子來了",
             description=f"幽幽子飄進了 **{voice.channel.name}**，想聽歌的話用 `/play` 點一首吧～",
-            color=discord.Color.from_rgb(255, 182, 193),
+            color=PINK,
         )
         await ctx.followup.send(embed=embed)
 
     async def leave_voice(self, ctx: discord.ApplicationContext) -> None:
+        await ctx.defer()
         if not ctx.guild or ctx.guild.voice_client is None:
-            await ctx.respond("🌸 幽幽子現在不在語音頻道裡哦～", ephemeral=True)
+            await ctx.followup.send("🌸 幽幽子現在不在語音頻道裡哦～")
+            return
+        voice = await self._ensure_same_voice(ctx)
+        if voice is None:
             return
         await self._disconnect_guild(ctx.guild.id, clear=True)
         embed = discord.Embed(
             title="🌸 幽幽子離開了",
             description="歌單收起來了，幽幽子先回白玉樓休息～",
-            color=discord.Color.from_rgb(255, 182, 193),
+            color=PINK,
         )
-        await ctx.respond(embed=embed)
+        await ctx.followup.send(embed=embed)
+
+    async def _idle_if_connected(self, guild_id: Optional[int]) -> None:
+        if guild_id is None:
+            return
+        guild = self.bot.get_guild(guild_id)
+        voice = guild.voice_client if guild else None
+        if voice is not None and voice.is_connected():
+            self._schedule_idle(guild_id)
 
     @discord.slash_command(name="play", description="🌸 點一首歌，讓幽幽子在語音頻道唱給你聽～")
     async def play(
@@ -614,106 +929,183 @@ class Music(commands.Cog):
         query: str = discord.Option(str, "SoundCloud 歌名或連結"),
     ):
         await ctx.defer()
+        if not ctx.guild:
+            await ctx.followup.send("🌸 語音指令只能在伺服器裡使用哦～")
+            return
         if shutil.which("ffmpeg") is None:
-            await ctx.followup.send("🌸 這台主機還沒安裝 FFmpeg，幽幽子暫時沒辦法唱歌～", ephemeral=True)
+            await ctx.followup.send("🌸 這台主機還沒安裝 FFmpeg，幽幽子暫時沒辦法唱歌～")
             return
         if not discord.opus.is_loaded():
             ensure_opus_loaded()
         if not discord.opus.is_loaded():
-            await ctx.followup.send("🌸 這台主機還沒準備好 libopus，幽幽子暫時沒辦法唱歌～", ephemeral=True)
+            await ctx.followup.send("🌸 這台主機還沒準備好 libopus，幽幽子暫時沒辦法唱歌～")
+            return
+
+        text = (query or "").strip()
+        if looks_like_url(text) and not is_soundcloud_url(text):
+            await ctx.followup.send(f"🌸 {UNSUPPORTED_LINK_MESSAGE}")
+            return
+        if self._voice_channel_of(ctx) is None:
+            await ctx.followup.send("🌸 先進入一個語音頻道，幽幽子才過得去哦～")
+            return
+
+        guild_id = ctx.guild.id
+        # Resolve before joining voice so a bad query never pulls the bot in.
+        try:
+            result = await self._resolve_query(text)
+        except MusicResolveError as e:
+            await ctx.followup.send(f"🌸 {e.message}")
+            await self._idle_if_connected(guild_id)
+            return
+        except Exception as e:
+            logger.warning("解析歌曲失敗 %s: %s", query, e)
+            await ctx.followup.send("🌸 幽幽子找不到這首 SoundCloud 歌曲，換個名字或連結再試試吧～")
+            await self._idle_if_connected(guild_id)
             return
 
         voice = await self._connect_to_author(ctx)
         if voice is None:
             return
 
-        try:
-            infos = await self._resolve_query(query)
-        except MusicResolveError as e:
-            await ctx.followup.send(f"🌸 {e.message}", ephemeral=True)
-            return
-        except Exception as e:
-            logger.warning("解析歌曲失敗 %s: %s", query, e)
-            await ctx.followup.send("🌸 幽幽子找不到這首 SoundCloud 歌曲，換個名字或連結再試試吧～", ephemeral=True)
-            return
+        queued: list[Track] = []
+        overflow = 0
+        async with self._lock(guild_id):
+            current_voice = ctx.guild.voice_client
+            if current_voice is None or not current_voice.is_connected():
+                # /leave or a kick happened while resolving.
+                left = True
+            else:
+                left = False
+                voice = current_voice
+                state = self._state(guild_id)
+                state.text_channel_id = ctx.channel.id if ctx.channel else state.text_channel_id
+                resolved_at = time.monotonic()
+                for info in result.tracks:
+                    track = Track(
+                        title=info["title"],
+                        webpage_url=info["webpage_url"],
+                        requester_id=ctx.author.id,
+                        requester_name=ctx.author.display_name,
+                        uploader=info.get("uploader") or "未知上傳者",
+                        duration=info.get("duration"),
+                        thumbnail=info.get("thumbnail"),
+                        lazy=bool(info.get("lazy")),
+                    )
+                    if info.get("stream_url"):
+                        track.stream_url = info["stream_url"]
+                        track.resolved_at = resolved_at
+                    try:
+                        state.enqueue(track)
+                    except ValueError:
+                        overflow += 1
+                        continue
+                    queued.append(track)
+                busy = (
+                    voice.is_playing()
+                    or voice.is_paused()
+                    or state.current is not None
+                    or state.starting
+                )
+                start_from_idle = bool(queued) and not busy
+                if start_from_idle:
+                    # /play sends the now-playing message itself.
+                    state.announce_start = False
 
-        state = self._state(ctx.guild.id)
-        state.text_channel_id = ctx.channel.id if ctx.channel else state.text_channel_id
-        queued = []
-        for info in infos:
-            track = Track(
-                title=info["title"],
-                webpage_url=info["webpage_url"],
-                requester_id=ctx.author.id,
-                requester_name=ctx.author.display_name,
-                uploader=info.get("uploader") or "未知上傳者",
-                duration=info.get("duration"),
-                thumbnail=info.get("thumbnail"),
-            )
-            try:
-                state.enqueue(track)
-            except ValueError:
-                break
-            queued.append(track)
-
+        if left:
+            await ctx.followup.send("🌸 幽幽子剛剛離開了語音頻道，再用 `/play` 叫她一次吧～")
+            return
         if not queued:
-            await ctx.followup.send("🌸 歌單已經滿了，先聽完幾首再點吧～", ephemeral=True)
+            await ctx.followup.send("🌸 歌單已經滿了，先聽完幾首再點吧～")
+            self._schedule_idle(guild_id)
             return
 
-        busy = voice.is_playing() or voice.is_paused() or state.current is not None
         first = queued[0]
-        if busy or len(queued) > 1:
+        notes = []
+        if result.skipped:
+            notes.append(f"有 {result.skipped} 首因為加密或試聽被跳過")
+        cut = result.truncated + overflow
+        if cut:
+            notes.append(f"歌單最多 {MAX_QUEUE_SIZE} 首，有 {cut} 首沒有加入")
+        note_text = ("\n" + "；".join(notes) + "～") if notes else ""
+
+        if busy or len(queued) > 1 or result.is_playlist:
             embed = discord.Embed(
                 title="🌸 已加入歌單",
                 description=(
-                    f"**{first.title}**\n"
-                    f"上傳者：{first.uploader}\n"
-                    f"{first.webpage_url}\n"
-                    f"這次加入了 **{len(queued)}** 首～"
+                    f"{link_title(first)}\n"
+                    f"上傳者：{escape_markdown(first.uploader)}\n"
+                    f"這次加入了 **{len(queued)}** 首～{note_text}"
                 ),
-                color=discord.Color.from_rgb(255, 182, 193),
+                color=PINK,
             )
             embed.add_field(name="長度", value=format_duration(first.duration), inline=True)
             await ctx.followup.send(embed=embed)
-            if not busy:
-                await self._start_next(ctx.guild.id)
+            if start_from_idle:
+                started = await self._start_next(guild_id)
+                if started is None:
+                    self._state(guild_id).announce_start = True
             return
 
-        await ctx.followup.send(
-            f"🌸 找到 **{first.title}**（{first.uploader}）了，幽幽子準備開唱～\n{first.webpage_url}"
-        )
-        await self._start_next(ctx.guild.id)
+        started = await self._start_next(guild_id)
+        if started is None:
+            state = self._state(guild_id)
+            state.announce_start = True
+            if state.current is first or first in state.items:
+                await ctx.followup.send(
+                    f"🌸 找到 {link_title(first)}（{escape_markdown(first.uploader)}）了，已經排進歌單～{note_text}"
+                )
+            else:
+                await ctx.followup.send(f"🌸 {link_title(first)} 這首歌幽幽子唱不出來～")
+            return
+        embed = self._now_playing_embed(started)
+        if note_text:
+            embed.description = (embed.description or "") + note_text
+        await ctx.followup.send(embed=embed)
 
     @discord.slash_command(name="skip", description="🌸 跳過現在這首歌，換下一首～")
     async def skip(self, ctx: discord.ApplicationContext):
         voice = await self._ensure_same_voice(ctx)
         if voice is None:
             return
-        state = self._state(ctx.guild.id)
-        if state.current is None and not voice.is_playing() and not voice.is_paused():
+        guild_id = ctx.guild.id
+        async with self._lock(guild_id):
+            state = self._state(guild_id)
+            nothing = (
+                state.current is None
+                and not voice.is_playing()
+                and not voice.is_paused()
+                and not state.starting
+            )
+            title = state.current.title if state.current else "這首歌"
+            if not nothing:
+                # Invalidate the current end callback and any in-flight resolve.
+                self._bump_generation(guild_id)
+                state.current = None
+                state.starting = False
+                state.announce_start = True
+                self._cancel_pause_timeout(guild_id)
+                if voice.is_playing() or voice.is_paused():
+                    voice.stop()
+        if nothing:
             await ctx.respond("🌸 現在沒有正在唱的歌哦～", ephemeral=True)
             return
-        title = state.current.title if state.current else "這首歌"
-        # Invalidate the current track's end callback, then start the next song here.
-        self._bump_generation(ctx.guild.id)
-        state.current = None
-        state.starting = False
-        if voice.is_playing() or voice.is_paused():
-            voice.stop()
-        await ctx.respond(f"🌸 跳過 **{title}**，換下一首～")
-        await self._start_next(ctx.guild.id)
+        await ctx.respond(f"🌸 跳過 **{escape_markdown(title)}**，換下一首～")
+        await self._start_next(guild_id)
 
     @discord.slash_command(name="stop", description="🌸 停止播放並清空歌單，但先留在語音頻道～")
     async def stop(self, ctx: discord.ApplicationContext):
         voice = await self._ensure_same_voice(ctx)
         if voice is None:
             return
-        state = self._state(ctx.guild.id)
-        self._bump_generation(ctx.guild.id)
-        state.clear()
-        if voice.is_playing() or voice.is_paused():
-            voice.stop()
-        self._schedule_idle(ctx.guild.id)
+        guild_id = ctx.guild.id
+        async with self._lock(guild_id):
+            state = self._state(guild_id)
+            self._bump_generation(guild_id)
+            state.clear()
+            self._cancel_pause_timeout(guild_id)
+            if voice.is_playing() or voice.is_paused():
+                voice.stop()
+        self._schedule_idle(guild_id)
         await ctx.respond("🌸 歌聲停下來了，歌單也清空囉～")
 
     @discord.slash_command(name="queue", description="🌸 看看幽幽子等等要唱哪些歌～")
@@ -722,27 +1114,14 @@ class Music(commands.Cog):
             await ctx.respond("🌸 語音指令只能在伺服器裡使用哦～", ephemeral=True)
             return
         state = self._state(ctx.guild.id)
-        lines = []
-        if state.current:
-            lines.append(
-                f"**正在唱：** {state.current.title} · {state.current.uploader} "
-                f"`{format_duration(state.current.duration)}`\n{state.current.webpage_url}"
-            )
-        if state.items:
-            for index, track in enumerate(state.snapshot()[:10], start=1):
-                lines.append(
-                    f"`{index}.` {track.title} · {track.uploader} "
-                    f"`{format_duration(track.duration)}` · {track.requester_name}\n{track.webpage_url}"
-                )
-            if len(state.items) > 10:
-                lines.append(f"……還有 {len(state.items) - 10} 首")
-        if not lines:
+        description = build_queue_description(state)
+        if not description:
             await ctx.respond("🌸 歌單是空的，用 `/play` 點一首吧～", ephemeral=True)
             return
         embed = discord.Embed(
             title="🌸 櫻花歌單",
-            description="\n".join(lines),
-            color=discord.Color.from_rgb(255, 182, 193),
+            description=description,
+            color=PINK,
         )
         await ctx.respond(embed=embed)
 
@@ -760,8 +1139,8 @@ class Music(commands.Cog):
         status = "暫停中" if voice and voice.is_paused() else "播放中"
         embed = discord.Embed(
             title="🎶 現在播放",
-            description=f"**{track.title}**\n{track.webpage_url}",
-            color=discord.Color.from_rgb(255, 182, 193),
+            description=link_title(track),
+            color=PINK,
         )
         embed.add_field(name="上傳者", value=track.uploader, inline=True)
         embed.add_field(name="狀態", value=status, inline=True)
@@ -777,10 +1156,15 @@ class Music(commands.Cog):
         voice = await self._ensure_same_voice(ctx)
         if voice is None:
             return
+        if voice.is_paused():
+            await ctx.respond("🌸 這首歌已經暫停了哦，想繼續就用 `/resume`～", ephemeral=True)
+            return
         if not voice.is_playing():
             await ctx.respond("🌸 現在沒有正在唱的歌哦～", ephemeral=True)
             return
         voice.pause()
+        self._state(ctx.guild.id).paused_at = time.monotonic()
+        self._schedule_pause_timeout(ctx.guild.id)
         await ctx.respond("🌸 歌聲先停在這裡，想繼續就用 `/resume`～")
 
     @discord.slash_command(name="resume", description="🌸 繼續剛才停下的歌～")
@@ -791,8 +1175,64 @@ class Music(commands.Cog):
         if not voice.is_paused():
             await ctx.respond("🌸 現在沒有暫停中的歌哦～", ephemeral=True)
             return
-        voice.resume()
-        await ctx.respond("🌸 歌聲繼續飄起來囉～")
+        guild_id = ctx.guild.id
+        state = self._state(guild_id)
+        self._cancel_pause_timeout(guild_id)
+        paused_for = time.monotonic() - state.paused_at if state.paused_at else 0.0
+        track = state.current
+        if track is None or paused_for <= STREAM_CACHE_TTL_SECONDS:
+            voice.resume()
+            state.paused_at = None
+            await ctx.respond("🌸 歌聲繼續飄起來囉～")
+            return
+
+        # Paused longer than the stream cache: the link may have expired.
+        await ctx.defer()
+        try:
+            info = await self._resolve(track.webpage_url)
+        except Exception as e:
+            logger.warning("暫停後重新解析失敗 %s: %s", track.title, e)
+            info = None
+
+        restart_failed = False
+        changed = False
+        async with self._lock(guild_id):
+            if state.current is not track or not voice.is_paused():
+                changed = True
+            elif info is None:
+                self._bump_generation(guild_id)
+                state.current = None
+                state.paused_at = None
+                try:
+                    voice.stop()
+                except Exception:
+                    pass
+                restart_failed = True
+            else:
+                track.apply_info(info)
+                track.cache_stream(info["stream_url"])
+                generation = self._bump_generation(guild_id)
+                try:
+                    voice.stop()
+                    source = self._make_source(info["stream_url"], state.volume)
+                    voice.play(
+                        source,
+                        after=lambda error, gid=guild_id, gen=generation: self._after_play(gid, gen, error),
+                    )
+                    state.paused_at = None
+                except Exception as e:
+                    logger.error("暫停後重新播放失敗: %s", e, exc_info=True)
+                    state.current = None
+                    state.paused_at = None
+                    restart_failed = True
+        if changed:
+            await ctx.followup.send("🌸 現在沒有暫停中的歌哦～")
+            return
+        if restart_failed:
+            await ctx.followup.send("🌸 暫停太久，這首歌接不回來了，先換下一首～")
+            await self._start_next(guild_id)
+            return
+        await ctx.followup.send("🌸 暫停有點久，幽幽子重新接上這首歌，從頭唱起囉～")
 
     @discord.slash_command(name="volume", description="🌸 調整幽幽子唱歌的音量～")
     async def volume(
@@ -815,20 +1255,48 @@ class Music(commands.Cog):
         guild = getattr(member, "guild", None)
         if guild is None:
             return
+        bot_id = self.bot.user.id if self.bot.user else None
+
+        # The bot itself was disconnected or kicked. Check before looking at
+        # guild.voice_client, which may already be gone.
+        if bot_id is not None and member.id == bot_id and getattr(after, "channel", None) is None:
+            async with self._lock(guild.id):
+                state = self.states.get(guild.id)
+                if state:
+                    state.clear()
+                    state.empty_leaving = False
+                self._cancel_idle(guild.id)
+                self._cancel_pause_timeout(guild.id)
+                self._bump_generation(guild.id)
+            return
+
         voice = guild.voice_client
         if voice is None or not voice.is_connected() or voice.channel is None:
             return
-        bot_id = self.bot.user.id if self.bot.user else None
-        if member.id == bot_id and after.channel is None:
-            state = self.states.get(guild.id)
-            if state:
-                state.clear()
-            self._cancel_idle(guild.id)
-            self._bump_generation(guild.id)
+        bot_channel_id = voice.channel.id
+        touched = {
+            getattr(getattr(before, "channel", None), "id", None),
+            getattr(getattr(after, "channel", None), "id", None),
+        }
+        if bot_channel_id not in touched:
             return
-        if not channel_has_listeners(voice.channel, bot_id):
-            await self._announce(guild.id, "🌸 語音頻道裡沒有人了，幽幽子先離開囉～")
-            await self._disconnect_guild(guild.id, clear=True)
+        if bot_id is not None and member.id == bot_id:
+            return
+
+        async with self._lock(guild.id):
+            voice = guild.voice_client
+            if voice is None or not voice.is_connected() or voice.channel is None:
+                return
+            state = self._state(guild.id)
+            if channel_has_listeners(voice.channel, bot_id):
+                state.empty_leaving = False
+                return
+            if state.empty_leaving:
+                return
+            state.empty_leaving = True
+
+        await self._announce(guild.id, "🌸 語音頻道裡沒有人了，幽幽子先離開囉～")
+        await self._disconnect_guild(guild.id, clear=True)
 
 
 def setup(bot: discord.Bot):

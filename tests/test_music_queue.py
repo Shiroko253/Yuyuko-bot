@@ -165,8 +165,269 @@ def main() -> None:
     test_empty_channel_detection()
     test_queue_limit()
     test_soundcloud_parse_and_rejects()
+    test_playlist_skips_bad_entries_and_truncates()
+    test_playlist_fetch_error_is_friendly()
+    test_short_link_playlist_detected_from_result()
+    test_search_is_flat_and_skips_preview()
+    test_stream_cache_ttl()
+    test_queue_description_links_and_truncation()
+    test_generation_race_skip_during_resolve()
+    test_failed_resolves_loop_and_cached_stream()
+    test_kick_cleanup_without_voice_client()
     print("MUSIC_QUEUE_OK")
 
+
+
+# ---------------------------------------------------------------------------
+# Mock-based checks for the SoundCloud fixes
+# ---------------------------------------------------------------------------
+
+import asyncio  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import commands.music as music  # noqa: E402
+from commands.music import (  # noqa: E402
+    GuildQueue as _GQ,
+    ResolveResult,
+    build_queue_description,
+    resolve_soundcloud_request,
+)
+
+
+def _flat_entry(slug: str) -> dict:
+    return {"_type": "url_transparent", "url": f"https://soundcloud.com/artist/{slug}", "ie_key": "Soundcloud"}
+
+
+def _full_info(slug: str, preview: bool = False) -> dict:
+    fmt = (
+        {"format_id": "http_mp3_preview", "url": f"https://cf-media.sndcdn.com/preview/0/30/{slug}.mp3", "abr": 128}
+        if preview
+        else {"format_id": "hls_aac_160k", "url": f"https://cf-media.sndcdn.com/{slug}.m3u8", "abr": 160}
+    )
+    return {
+        "extractor_key": "Soundcloud",
+        "title": f"歌 {slug}",
+        "uploader": "幽幽子",
+        "duration": 100,
+        "webpage_url": f"https://soundcloud.com/artist/{slug}",
+        "formats": [fmt],
+    }
+
+
+def test_playlist_skips_bad_entries_and_truncates() -> None:
+    entries = [None, _flat_entry("a"), {"url": "https://www.youtube.com/watch?v=x"}] + [
+        _flat_entry(f"t{i}") for i in range(60)
+    ]
+    fake = mock.Mock(return_value={"_type": "playlist", "entries": entries})
+    with mock.patch.object(music, "_extract_info", fake):
+        result = resolve_soundcloud_request("https://soundcloud.com/artist/sets/mix")
+    assert isinstance(result, ResolveResult)
+    assert result.is_playlist
+    assert len(result.tracks) == 50, len(result.tracks)
+    assert result.skipped == 2, result.skipped
+    assert result.truncated == 11, result.truncated
+    assert all(track["lazy"] and track["stream_url"] is None for track in result.tracks)
+    # Only the flat listing is fetched; entries are resolved lazily at play time.
+    assert fake.call_count == 1
+    assert fake.call_args.kwargs.get("flat") is True
+
+
+def test_playlist_fetch_error_is_friendly() -> None:
+    def boom(*args, **kwargs):
+        raise RuntimeError("ERROR: [soundcloud] 1: This video is DRM protected")
+
+    with mock.patch.object(music, "_extract_info", boom):
+        try:
+            resolve_soundcloud_request("https://soundcloud.com/artist/sets/mix")
+        except MusicResolveError as exc:
+            assert "加密" in exc.message
+        else:
+            raise AssertionError("playlist failure should become MusicResolveError")
+
+
+def test_short_link_playlist_detected_from_result() -> None:
+    calls = []
+
+    def fake(query, *, playlist, flat=False):
+        calls.append((query, playlist, flat))
+        if "on.soundcloud.com" in query:
+            return {"_type": "playlist", "entries": [_flat_entry("p1"), _flat_entry("p2")]}
+        return _full_info("single")
+
+    with mock.patch.object(music, "_extract_info", fake):
+        result = resolve_soundcloud_request("https://on.soundcloud.com/abc123")
+        single = resolve_soundcloud_request("https://on.soundcloud.com/trackonly")
+    assert result.is_playlist and len(result.tracks) == 2
+    assert calls[0][1] is True and calls[0][2] is True
+
+    def fake_track(query, *, playlist, flat=False):
+        return _full_info("single")
+
+    with mock.patch.object(music, "_extract_info", fake_track):
+        single = resolve_soundcloud_request("https://on.soundcloud.com/trackonly")
+    assert not single.is_playlist and len(single.tracks) == 1
+    assert single.tracks[0]["stream_url"].endswith("single.m3u8")
+
+
+def test_search_is_flat_and_skips_preview() -> None:
+    calls = []
+
+    def fake(query, *, playlist, flat=False):
+        calls.append((query, flat))
+        if query.startswith("scsearch"):
+            assert flat is True
+            return {
+                "_type": "playlist",
+                "entries": [
+                    {"url": "https://api.soundcloud.com/tracks/1", "webpage_url": "https://soundcloud.com/artist/prev"},
+                    {"url": "https://api.soundcloud.com/tracks/2", "webpage_url": "https://soundcloud.com/artist/good"},
+                ],
+            }
+        if query.endswith("/prev"):
+            return _full_info("prev", preview=True)
+        return _full_info("good")
+
+    with mock.patch.object(music, "_extract_info", fake):
+        result = resolve_soundcloud_request("lofi")
+    assert len(result.tracks) == 1
+    assert result.tracks[0]["webpage_url"].endswith("/good")
+    assert len(calls) == 3
+
+
+def test_stream_cache_ttl() -> None:
+    track = _track("cache")
+    track.cache_stream("https://stream/1")
+    assert track.fresh_stream_url() == "https://stream/1"
+    assert track.fresh_stream_url(track.resolved_at + 61) is None
+
+
+def test_queue_description_links_and_truncation() -> None:
+    state = _GQ()
+    state.current = Track(title="現*在", webpage_url="https://soundcloud.com/a/now", requester_id=1, requester_name="A")
+    for i in range(50):
+        state.enqueue(
+            Track(
+                title=f"很長的歌名{i}_" + "字" * 120,
+                webpage_url=f"https://soundcloud.com/a/{i}",
+                requester_id=1,
+                requester_name="點歌*人",
+            )
+        )
+    text = build_queue_description(state)
+    assert len(text) <= 3800, len(text)
+    assert "[現\\*在](https://soundcloud.com/a/now)" in text, text[:200]
+    assert "還有" in text
+    hidden = int(text.rsplit("還有 ", 1)[1].split(" ", 1)[0])
+    shown = sum(1 for line in text.split("\n") if line.startswith("`") and "` " in line)
+    assert hidden + shown == 50, (hidden, shown)
+
+
+class _FakeVoice:
+    def __init__(self, channel):
+        self.channel = channel
+        self.playing = False
+        self.paused = False
+        self.played = []
+
+    def is_connected(self):
+        return True
+
+    def is_playing(self):
+        return self.playing
+
+    def is_paused(self):
+        return self.paused
+
+    def play(self, source, after=None):
+        self.playing = True
+        self.played.append(source)
+
+    def stop(self):
+        self.playing = False
+        self.paused = False
+
+
+def _fake_music():
+    bot = SimpleNamespace(user=SimpleNamespace(id=99), loop=None, close=None, voice_clients=[])
+    channel = SimpleNamespace(id=5, members=[])
+    voice = _FakeVoice(channel)
+    guild = SimpleNamespace(id=1, voice_client=voice)
+    bot.get_guild = lambda gid: guild if gid == 1 else None
+    bot.get_channel = lambda cid: None
+    with mock.patch.object(music, "ensure_opus_loaded"):
+        cog = music.Music(bot)
+    cog._make_source = lambda url, volume: ("source", url)
+    return cog, voice
+
+
+def test_generation_race_skip_during_resolve() -> None:
+    async def scenario():
+        cog, voice = _fake_music()
+        state = cog._state(1)
+        state.enqueue(Track(title="A", webpage_url="https://soundcloud.com/a/a", requester_id=1, requester_name="x"))
+        state.enqueue(Track(title="B", webpage_url="https://soundcloud.com/a/b", requester_id=1, requester_name="x"))
+        gate = asyncio.Event()
+
+        async def slow_resolve(url):
+            await gate.wait()
+            return {"stream_url": "https://stream/a", "title": "A"}
+
+        cog._resolve = slow_resolve
+        task = asyncio.create_task(cog._start_next(1))
+        await asyncio.sleep(0.01)
+        assert state.starting and state.current is not None and state.current.title == "A"
+        # Simulate /skip while A is resolving.
+        async with cog._lock(1):
+            cog._bump_generation(1)
+            state.current = None
+            state.starting = False
+        gate.set()
+        await task
+        # The stale resolve must not touch state or start A.
+        assert voice.played == [], voice.played
+        assert state.current is None
+        assert [t.title for t in state.items] == ["B"], [t.title for t in state.items]
+        assert state.starting is False
+
+    asyncio.run(scenario())
+
+
+def test_failed_resolves_loop_and_cached_stream() -> None:
+    async def scenario():
+        cog, voice = _fake_music()
+        state = cog._state(1)
+        for name in ("bad1", "bad2", "good"):
+            state.enqueue(Track(title=name, webpage_url=f"https://soundcloud.com/a/{name}", requester_id=1, requester_name="x"))
+        good = state.items[-1]
+        good.cache_stream("https://stream/cached")
+        resolved = []
+
+        async def resolve(url):
+            resolved.append(url)
+            raise MusicResolveError(PREVIEW_MESSAGE)
+
+        cog._resolve = resolve
+        started = await cog._start_next(1)
+        assert started is good
+        assert resolved == ["https://soundcloud.com/a/bad1", "https://soundcloud.com/a/bad2"], resolved
+        assert voice.played == [("source", "https://stream/cached")]
+
+    asyncio.run(scenario())
+
+
+def test_kick_cleanup_without_voice_client() -> None:
+    async def scenario():
+        cog, voice = _fake_music()
+        state = cog._state(1)
+        state.enqueue(_track("x"))
+        before_gen = cog.generations.get(1, 0)
+        guild = SimpleNamespace(id=1, voice_client=None)
+        member = SimpleNamespace(id=99, guild=guild)
+        await cog.on_voice_state_update(member, SimpleNamespace(channel=voice.channel), SimpleNamespace(channel=None))
+        assert state.items == []
+        assert cog.generations.get(1, 0) == before_gen + 1
+
+    asyncio.run(scenario())
 
 if __name__ == "__main__":
     main()
