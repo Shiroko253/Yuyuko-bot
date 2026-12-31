@@ -379,6 +379,8 @@ def metadata_unplayable(meta: dict) -> bool:
     if policy in ("BLOCK", "SNIP"):
         return True
     transcodings = [t for t in ((meta.get("media") or {}).get("transcodings") or []) if isinstance(t, dict)]
+    if not transcodings:
+        return False
     if not any(
         (not t.get("snipped"))
         and "encrypted-hls" not in str((t.get("format") or {}).get("protocol") or "").lower()

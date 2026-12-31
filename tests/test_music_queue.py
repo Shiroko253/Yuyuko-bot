@@ -767,7 +767,7 @@ def test_metadata_policy_and_mixed_transcodings() -> None:
     assert not music.metadata_unplayable(_meta(1, "allow", policy="ALLOW"))
     assert music.metadata_unplayable(_meta(1, "block", policy="BLOCK"))
     assert music.metadata_unplayable(_meta(1, "snip", policy="SNIP"))
-    assert music.metadata_unplayable(_meta(1, "none", protocols=()))
+    assert not music.metadata_unplayable(_meta(1, "none", protocols=()))  # no transcodings -> lazy fallback
     mixed = _meta(1, "mixed", protocols=("hls", "cbc-encrypted-hls"))
     mixed["media"]["transcodings"][0]["snipped"] = True
     assert music.metadata_unplayable(mixed)
