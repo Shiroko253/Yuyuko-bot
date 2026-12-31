@@ -73,6 +73,14 @@ class SakuraDrift(commands.Cog):
 
         logger.info("心跳與斷線監控系統已載入，幽幽子開始守望櫻花湖")
 
+        # Hot reload while the bot is already running: start the heartbeat now.
+        # Never create tasks here during normal startup (no running loop yet).
+        try:
+            if self.bot.is_ready() and self.bot.loop.is_running():
+                self.bot.loop.create_task(self._ensure_heartbeat_later())
+        except Exception as e:
+            logger.warning(f"熱重載時無法啟動心跳守望: {e}")
+
     def _is_shutting_down(self) -> bool:
         return bool(getattr(self.bot, "_is_shutting_down", False)) or self.bot.is_closed()
 
@@ -262,6 +270,15 @@ class SakuraDrift(commands.Cog):
         except Exception as e:
             logger.error(f"靈訊傳送失敗: {e}", exc_info=True)
 
+    def _ensure_heartbeat(self) -> None:
+        """啟動心跳守望任務；已經在跑就不再重複啟動"""
+        if self.bg_task is None or self.bg_task.done():
+            self.bg_task = asyncio.create_task(self._heartbeat_watch())
+            logger.info("幽幽子的心跳守望任務已啟動")
+
+    async def _ensure_heartbeat_later(self) -> None:
+        self._ensure_heartbeat()
+
     async def close_http_session(self) -> None:
         if self.bg_task and not self.bg_task.done():
             self.bg_task.cancel()
@@ -414,8 +431,7 @@ class SakuraDrift(commands.Cog):
             f"🌸 Bot 完全就緒於 {format_timestamp(now)} "
             f"（今日統計: 斷線 {stats['disconnect']} 次, 重連 {stats['reconnect']} 次）"
         )
-        if self.bg_task is None or self.bg_task.done():
-            self.bg_task = asyncio.create_task(self._heartbeat_watch())
+        self._ensure_heartbeat()
 
 
 def setup(bot: discord.Bot):

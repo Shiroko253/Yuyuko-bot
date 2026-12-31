@@ -174,6 +174,15 @@ def main() -> None:
     test_generation_race_skip_during_resolve()
     test_failed_resolves_loop_and_cached_stream()
     test_kick_cleanup_without_voice_client()
+    test_playlist_metadata_filters_and_titles()
+    test_playlist_metadata_failure_falls_back_to_lazy()
+    test_link_title_escaping_and_api_urls()
+    test_skipped_message_length_cap()
+    test_short_link_redirect_fallback()
+    test_single_song_failure_reported_once_and_interrupt_silent()
+    test_playlist_start_keeps_now_playing_announcement()
+    test_pause_timeout_rechecks_under_lock()
+    test_close_hook_uses_current_cog()
     print("MUSIC_QUEUE_OK")
 
 
@@ -256,7 +265,6 @@ def test_short_link_playlist_detected_from_result() -> None:
 
     with mock.patch.object(music, "_extract_info", fake):
         result = resolve_soundcloud_request("https://on.soundcloud.com/abc123")
-        single = resolve_soundcloud_request("https://on.soundcloud.com/trackonly")
     assert result.is_playlist and len(result.tracks) == 2
     assert calls[0][1] is True and calls[0][2] is True
 
@@ -428,6 +436,209 @@ def test_kick_cleanup_without_voice_client() -> None:
         assert cog.generations.get(1, 0) == before_gen + 1
 
     asyncio.run(scenario())
+
+def _meta(track_id, title, policy="ALLOW", protocols=("hls",), snipped=False):
+    return {
+        "id": int(track_id),
+        "title": title,
+        "duration": 123000,
+        "permalink_url": f"https://soundcloud.com/artist/{track_id}",
+        "policy": policy,
+        "user": {"username": f"user{track_id}"},
+        "media": {"transcodings": [{"snipped": snipped, "format": {"protocol": p}} for p in protocols]},
+    }
+
+
+def test_playlist_metadata_filters_and_titles() -> None:
+    entries = [
+        {"id": "1", "url": "https://soundcloud.com/artist/ok"},
+        {"id": "2", "url": "https://api-v2.soundcloud.com/tracks/2"},
+        {"id": "3", "url": "https://api-v2.soundcloud.com/tracks/3"},
+        {"id": "4", "url": "https://api-v2.soundcloud.com/tracks/4"},
+        {"id": "5", "url": "https://api-v2.soundcloud.com/tracks/5"},
+    ]
+    metas = {
+        "1": _meta(1, "可以播"),
+        "2": _meta(2, "試聽", policy="SNIP", snipped=True),
+        "3": _meta(3, "封鎖", policy="BLOCK"),
+        "4": _meta(4, "加密", protocols=("cbc-encrypted-hls", "ctr-encrypted-hls")),
+        "5": _meta(5, "也可以播"),
+    }
+    with mock.patch.object(music, "_extract_info", mock.Mock(return_value={"_type": "playlist", "id": "9", "entries": entries})):
+        with mock.patch.object(music, "fetch_tracks_metadata", mock.Mock(return_value=metas)) as fetch:
+            result = resolve_soundcloud_request("https://soundcloud.com/artist/sets/mix")
+    assert fetch.call_count == 1
+    assert [t["title"] for t in result.tracks] == ["可以播", "也可以播"], result.tracks
+    assert result.skipped == 3, result.skipped
+    assert result.tracks[1]["uploader"] == "user5"
+    assert result.tracks[1]["duration"] == 123
+    assert all(t["webpage_url"].startswith("https://soundcloud.com/") for t in result.tracks)
+
+
+def test_playlist_metadata_failure_falls_back_to_lazy() -> None:
+    entries = [{"id": "1", "url": "https://soundcloud.com/artist/some-song", "album_artist": "專輯作者"}]
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("api down")
+
+    with mock.patch.object(music, "_extract_info", mock.Mock(return_value={"_type": "playlist", "entries": entries})):
+        with mock.patch.object(music, "fetch_tracks_metadata", boom):
+            result = resolve_soundcloud_request("https://soundcloud.com/artist/sets/mix")
+    assert len(result.tracks) == 1 and result.skipped == 0
+    assert result.tracks[0]["lazy"] is True
+    assert result.tracks[0]["uploader"] == "專輯作者"
+
+
+def test_link_title_escaping_and_api_urls() -> None:
+    track = Track(title="[夜*櫻]", webpage_url="https://soundcloud.com/a/b", requester_id=1, requester_name="x")
+    text = music.link_title(track)
+    assert text.startswith("[\\[夜\\*櫻\\]](https://soundcloud.com/a/b)"), text
+    api = Track(title="歌", webpage_url="https://api-v2.soundcloud.com/tracks/5", requester_id=1, requester_name="x")
+    assert music.link_title(api) == "**歌**"
+    api1 = Track(title="歌", webpage_url="https://api.soundcloud.com/tracks/5", requester_id=1, requester_name="x")
+    assert music.link_title(api1) == "**歌**"
+
+
+def test_skipped_message_length_cap() -> None:
+    skipped = [f"《{'長' * 190}{i}》這首歌幽幽子唱不出來，" for i in range(10)]
+    message = music.Music._skipped_message(skipped)
+    assert len(message) <= music.SKIPPED_MESSAGE_LIMIT + 20, len(message)
+    short = music.Music._skipped_message(["《a》x，", "《b》y，"])
+    assert "有 2 首" in short
+
+
+def test_short_link_redirect_fallback() -> None:
+    calls = []
+
+    def fake(query, *, playlist, flat=False):
+        calls.append(query)
+        if "on.soundcloud.com" in query:
+            raise RuntimeError("Unable to download webpage: redirect page")
+        return {"_type": "playlist", "entries": [_flat_entry("s1"), _flat_entry("s2")]}
+
+    with mock.patch.object(music, "_extract_info", fake):
+        with mock.patch.object(music, "resolve_short_link", mock.Mock(return_value="https://soundcloud.com/artist/sets/mix")):
+            with mock.patch.object(music, "fetch_tracks_metadata", mock.Mock(return_value={})):
+                result = resolve_soundcloud_request("https://on.soundcloud.com/shortset")
+    assert result.is_playlist and len(result.tracks) == 2
+    assert calls[-1] == "https://soundcloud.com/artist/sets/mix"
+
+
+def test_single_song_failure_reported_once_and_interrupt_silent() -> None:
+    async def scenario():
+        cog, voice = _fake_music()
+        state = cog._state(1)
+        state.enqueue(Track(title="bad", webpage_url="https://soundcloud.com/a/bad", requester_id=1, requester_name="x"))
+        state.announce_start = False
+
+        async def fail(url):
+            raise MusicResolveError(PREVIEW_MESSAGE)
+
+        cog._resolve = fail
+        announced = []
+
+        async def announce(gid, content="", embed=None, channel_id=None):
+            announced.append(content)
+
+        cog._announce = announce
+        outcome = {}
+        started = await cog._start_next(1, outcome)
+        assert started is None and outcome.get("status") == "failed", outcome
+        assert announced == [], announced
+
+        # Interrupted by /skip while resolving.
+        state.enqueue(Track(title="slow", webpage_url="https://soundcloud.com/a/slow", requester_id=1, requester_name="x"))
+        gate = asyncio.Event()
+
+        async def slow(url):
+            await gate.wait()
+            raise MusicResolveError(PREVIEW_MESSAGE)
+
+        cog._resolve = slow
+        outcome = {}
+        task = asyncio.create_task(cog._start_next(1, outcome))
+        await asyncio.sleep(0.01)
+        async with cog._lock(1):
+            cog._bump_generation(1)
+            state.current = None
+            state.starting = False
+        gate.set()
+        assert await task is None
+        assert outcome.get("status") == "interrupted", outcome
+        assert announced == []
+
+    asyncio.run(scenario())
+
+
+def test_playlist_start_keeps_now_playing_announcement() -> None:
+    async def scenario():
+        cog, voice = _fake_music()
+        state = cog._state(1)
+        state.enqueue(Track(title="p1", webpage_url="https://soundcloud.com/a/p1", requester_id=1, requester_name="x"))
+        embeds = []
+
+        async def announce(gid, content="", embed=None, channel_id=None):
+            if embed is not None:
+                embeds.append(embed.title)
+
+        cog._announce = announce
+        state.items[0].cache_stream("https://stream/p1")
+        await cog._start_next(1)
+        assert embeds == ["🎶 現在播放"], embeds
+
+    asyncio.run(scenario())
+
+
+def test_pause_timeout_rechecks_under_lock() -> None:
+    async def scenario():
+        cog, voice = _fake_music()
+        voice.paused = True
+        disconnected = []
+
+        async def disconnect(gid, clear):
+            disconnected.append(gid)
+
+        cog._disconnect_guild = disconnect
+        with mock.patch.object(music, "PAUSE_TIMEOUT_SECONDS", 0.05):
+            task = asyncio.create_task(cog._pause_timeout(1))
+            # Hold the lock and resume before the timeout body runs.
+            async with cog._lock(1):
+                await asyncio.sleep(0.1)
+                voice.paused = False
+                voice.playing = True
+            await task
+        assert disconnected == [], disconnected
+
+    asyncio.run(scenario())
+
+
+def test_close_hook_uses_current_cog() -> None:
+    async def scenario():
+        cog, voice = _fake_music()
+        bot = cog.bot
+        calls = []
+        current = SimpleNamespace(disconnect_all=None)
+
+        async def new_disconnect():
+            calls.append("new")
+
+        current.disconnect_all = new_disconnect
+        bot.get_cog = lambda name: current if name == "Music" else None
+
+        async def original_close(*a, **k):
+            calls.append("original")
+
+        bot.close = original_close
+        bot._music_close_hook_installed = False
+        cog._install_close_hook()
+        wrapped = bot.close
+        cog._install_close_hook()
+        assert bot.close is wrapped
+        await bot.close()
+        assert calls == ["new", "original"], calls
+
+    asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     main()
